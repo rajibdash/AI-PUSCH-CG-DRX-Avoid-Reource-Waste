@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+
+"""
+Gymnasium Environment for 5G-Advanced / 6G AI-Assisted PUSCH Optimization
+via Joint Configured Grant (CG) & DTX/DRX Scheduling.
+
+Integrates:
+  1. Realistic Uplink Traffic Models (XR, IIoT, Bursty MMPP)
+  2. Time-Correlated Rayleigh/Rician Fading + 3GPP BLER Link Adaptation
+  3. 3GPP NR MAC State Machine (`NRMacScheduler`) with CG Type 1/2, UE C-DRX,
+     and Rel-18 gNB Cell-DTX/DRX
+  4. Episode Telemetry & Configured Grant Waste Metrics (`EpisodeMetricsTracker`)
+
+The agent acts on the slow control loop: one environment step applies a CG/DRX
+configuration and simulates `decision_interval_slots` slots (10 ms by default).
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    import gymnasium as gym
+    from gymnasium import spaces
+except ImportError as exc:
+    raise ImportError(
+        "gymnasium is required for nr_pusch_env.py. Install via `pip install gymnasium`."
+    ) from exc
+
+from src.env.drx_controller import CellDTXConfig
+from src.env.mac_scheduler import COUNTER_KEYS, NRMacScheduler, SchedulerConfig
+from src.env.phy_channel import ChannelConfig, PowerModelConfig, UplinkChannel
+from src.env.traffic_models import BaseTrafficGenerator, build_traffic_generator
+from src.utils.metrics import EpisodeMetricsTracker
+
+SINR_OBS_MIN_DB = -5.0
+SINR_OBS_RANGE_DB = 35.0
+OBS_DIM = 14
+
+
+@dataclass
+class RewardWeights:
+    """Multi-objective reward weights."""
+
+    w_throughput: float = 1.0
+    w_latency: float = 1.5
+    w_drop: float = 5.0
+    w_ue_energy: float = 0.8
+    w_gnb_energy: float = 0.4
+    w_cg_idle: float = 0.6
+    w_prb_waste: float = 0.7
+    w_signaling: float = 0.15
+
+
+@dataclass
+class EnvConfig:
+    """Top-level configuration for the 5G NR PUSCH CG + DTX/DRX environment."""
+
+    episode_slots: int = 2000              # 2000 slots * 0.5 ms = 1.0 second per episode
+    decision_interval_slots: int = 20      # Slow-loop decision period W (10 ms)
+    traffic_profile: str = "xr"            # "xr", "iiot", or "mmpp"
+    traffic_params: Dict[str, Any] = field(default_factory=dict)
+
+    channel: ChannelConfig = field(default_factory=ChannelConfig)
+    scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
+    power: PowerModelConfig = field(default_factory=PowerModelConfig)
+    reward_weights: RewardWeights = field(default_factory=RewardWeights)
+
+    cell_dtx_control: bool = True          # False keeps the cell always on (ablation)
+    default_cell_dtx_cycle_slots: int = 16  # Cell-DTX cycle used when UE DRX is disabled
+
+    # Observation / reward normalization
+    buffer_norm_bytes: float = 16000.0
+    arrival_window_slots: int = 100        # 50 ms of arrival history
+    arrival_norm_bytes: float = 8000.0     # Bytes per arrival window mapped to 1.0
+    throughput_norm_bytes: float = 4000.0
+    forecast_bytes_norm: float = 8000.0
+
+
+class UeTelemetry:
+    """Rolling per-UE arrival and channel statistics used to build observations."""
+
+    def __init__(self, arrival_window_slots: int = 100, sinr_ema_alpha: float = 0.1) -> None:
+        self.window = max(2, arrival_window_slots)
+        self.alpha = sinr_ema_alpha
+        self._bytes: Deque[float] = deque(maxlen=self.window)
+        self.sinr_db = 0.0
+        self.sinr_avg_db = 0.0
+        self.nack_rate = 0.0
+        self.arrival_ema = 0.0
+        self._sinr_initialized = False
+
+    def reset(self) -> None:
+        self._bytes.clear()
+        self.sinr_db = 0.0
+        self.sinr_avg_db = 0.0
+        self.nack_rate = 0.0
+        self.arrival_ema = 0.0
+        self._sinr_initialized = False
+
+    def record_slot(self, arrived_bytes: float, sinr_db: float) -> None:
+        self._bytes.append(float(arrived_bytes))
+        self.sinr_db = float(sinr_db)
+        if self._sinr_initialized:
+            self.sinr_avg_db += self.alpha * (self.sinr_db - self.sinr_avg_db)
+        else:
+            self.sinr_avg_db = self.sinr_db
+            self._sinr_initialized = True
+
+    def record_window(self, tb_transmissions: float, harq_nacks: float, arrived_bytes: float) -> None:
+        if tb_transmissions > 0:
+            self.nack_rate += 0.3 * (harq_nacks / tb_transmissions - self.nack_rate)
+        self.arrival_ema += 0.3 * (arrived_bytes - self.arrival_ema)
+
+    @property
+    def window_bytes(self) -> float:
+        return float(sum(self._bytes))
+
+    @property
+    def arrival_prob_per_slot(self) -> float:
+        if not self._bytes:
+            return 0.0
+        return float(sum(1 for b in self._bytes if b > 0) / len(self._bytes))
+
+    @property
+    def burstiness(self) -> float:
+        """Squared coefficient of variation of inter-arrival times, mapped to [0, 1)."""
+        idx = [i for i, b in enumerate(self._bytes) if b > 0]
+        if len(idx) < 3:
+            return 0.0
+        gaps = np.diff(idx).astype(np.float64)
+        cv2 = float(np.var(gaps) / max(1e-9, np.mean(gaps) ** 2))
+        return cv2 / (1.0 + cv2)
+
+    def heuristic_forecast(self, horizon_slots: int) -> Tuple[float, float, float]:
+        """History-based stand-in for the neural forecaster: (p_next, p_horizon, bytes)."""
+        p_slot = self.arrival_prob_per_slot
+        p_horizon = 1.0 - (1.0 - p_slot) ** horizon_slots
+        mean_bytes = self.window_bytes / max(1, len(self._bytes))
+        return p_slot, p_horizon, mean_bytes * horizon_slots
+
+
+def sinr_to_obs(sinr_db: float) -> float:
+    return float(np.clip((sinr_db - SINR_OBS_MIN_DB) / SINR_OBS_RANGE_DB, 0.0, 1.0))
+
+
+_CELL_KEYS = COUNTER_KEYS + ("gnb_energy_mj",)
+
+
+def _new_window_totals(keys: Tuple[str, ...]) -> Dict[str, Any]:
+    totals: Dict[str, Any] = dict.fromkeys(keys, 0.0)
+    totals["completed_packet_delays_slots"] = []
+    return totals
+
+
+def _accumulate(total: Dict[str, Any], stats: Dict[str, Any], keys: Tuple[str, ...]) -> None:
+    for key in keys:
+        total[key] += stats[key]
+    total["completed_packet_delays_slots"].extend(stats["completed_packet_delays_slots"])
+
+
+@dataclass
+class WindowResult:
+    """Aggregated outcome of one decision window."""
+
+    slots: int
+    cell: Dict[str, Any]
+    per_ue: List[Dict[str, Any]]
+    slot_arrived_bytes: List[List[float]]  # [ue][slot]
+    slot_buffer_bytes: List[List[float]]   # [ue][slot]
+    cell_active_slots: int
+
+
+class CellSimulator:
+    """
+    Slot-level cell simulation shared by the single-UE and multi-UE environments:
+    traffic generators, fading channels, the MAC scheduler and KPI trackers.
+    """
+
+    def __init__(
+        self,
+        scheduler: SchedulerConfig,
+        power: PowerModelConfig,
+        traffic_specs: Sequence[Tuple[str, Dict[str, Any]]],
+        channel_configs: Sequence[ChannelConfig],
+        priority_weights: Optional[Sequence[float]] = None,
+        arrival_window_slots: int = 100,
+    ) -> None:
+        if len(traffic_specs) != len(channel_configs):
+            raise ValueError("traffic_specs and channel_configs must have one entry per UE")
+        self.scheduler = scheduler
+        self.power = power
+        self.num_ues = len(traffic_specs)
+        self.rng = np.random.default_rng()
+        self.mac = NRMacScheduler(
+            num_ues=self.num_ues,
+            config=scheduler,
+            power=power,
+            priority_weights=priority_weights,
+        )
+        self.traffic: List[BaseTrafficGenerator] = [
+            build_traffic_generator(
+                profile=profile,
+                slot_duration_ms=scheduler.slot_duration_ms,
+                overrides=params,
+            )
+            for profile, params in traffic_specs
+        ]
+        self.channels = [UplinkChannel(cfg, self.rng) for cfg in channel_configs]
+        self.tracker = EpisodeMetricsTracker(slot_duration_ms=scheduler.slot_duration_ms)
+        self.ue_trackers = [
+            EpisodeMetricsTracker(slot_duration_ms=scheduler.slot_duration_ms)
+            for _ in range(self.num_ues)
+        ]
+        self.telemetry = [UeTelemetry(arrival_window_slots) for _ in range(self.num_ues)]
+        self.slot = 0
+        self.record_trace = False
+        self.trace: List[Dict[str, Any]] = []
+
+    def reset(self, seed: Optional[int] = None) -> None:
+        self.rng = np.random.default_rng(seed)
+        self.slot = 0
+        self.trace = []
+        self.mac.reset()
+        self.tracker.reset()
+        for i in range(self.num_ues):
+            self.traffic[i].reset(seed=int(self.rng.integers(0, 2**31 - 1)))
+            self.channels[i].reset(self.rng)
+            self.ue_trackers[i].reset()
+            self.telemetry[i].reset()
+            self.telemetry[i].record_slot(0.0, self.channels[i].sinr_db())
+
+    def pdb_slots(self, ue_id: int) -> float:
+        return max(1.0, self.traffic[ue_id].pdb_ms / self.scheduler.slot_duration_ms)
+
+    def run_window(self, num_slots: int) -> WindowResult:
+        """Simulate `num_slots` slots under the current MAC configuration."""
+        cell = _new_window_totals(_CELL_KEYS)
+        per_ue = [_new_window_totals(COUNTER_KEYS) for _ in range(self.num_ues)]
+        arrived = [[0.0] * num_slots for _ in range(self.num_ues)]
+        buffered = [[0.0] * num_slots for _ in range(self.num_ues)]
+        cell_active_slots = 0
+
+        for k in range(num_slots):
+            slot = self.slot
+            for i in range(self.num_ues):
+                packets = self.traffic[i].step(slot)
+                arrived[i][k] = float(sum(p.size_bytes for p in packets))
+                if packets:
+                    self.mac.enqueue_packets(i, packets)
+                self.channels[i].step()
+
+            stats = self.mac.step_slot(slot, rng=self.rng, channels=self.channels)
+            self.tracker.update(stats)
+            _accumulate(cell, stats, _CELL_KEYS)
+            cell_active_slots += int(stats["cell_rx_active"])
+            for i in range(self.num_ues):
+                ue_stats = stats["per_ue"][i]
+                self.ue_trackers[i].update(ue_stats)
+                _accumulate(per_ue[i], ue_stats, COUNTER_KEYS)
+                buffered[i][k] = float(self.mac.ues[i].buffer_bytes)
+                self.telemetry[i].record_slot(arrived[i][k], self.channels[i].sinr_db())
+
+            if self.record_trace:
+                self.trace.append(
+                    {
+                        "slot": slot,
+                        "arrived_bytes": [arrived[i][k] for i in range(self.num_ues)],
+                        "ue_power_states": list(stats["ue_power_states"]),
+                        "ue_tx_prbs": list(stats["ue_tx_prbs"]),
+                        "cg_occasion": [s["cg_occasions_total"] > 0 for s in stats["per_ue"]],
+                        "cell_active": bool(stats["cell_rx_active"]),
+                    }
+                )
+            self.slot += 1
+
+        for i in range(self.num_ues):
+            self.telemetry[i].record_window(
+                per_ue[i]["tb_transmissions"],
+                per_ue[i]["harq_nacks"],
+                per_ue[i]["arrived_bytes"],
+            )
+        return WindowResult(num_slots, cell, per_ue, arrived, buffered, cell_active_slots)
+
+
+class NRPuschCgDrxEnv(gym.Env):
+    """
+    Gymnasium environment for joint Configured Grant (CG) & DTX/DRX control of one UE.
+
+    Action Space (MultiDiscrete), indices into the `SchedulerConfig` codebooks:
+      [0] cg_period_idx  : `cg_period_choices` (0 slots = CG deactivated, DG only)
+      [1] cg_prb_idx     : `cg_prb_choices`
+      [2] cg_mcs_idx     : `cg_mcs_choices`
+      [3] cg_rep_idx     : `cg_rep_choices`
+      [4] drx_cycle_idx  : `drx_cycle_choices` (0 slots = always active)
+      [5] cell_dtx       : {0 = cell always on, 1 = Cell-DTX/DRX aligned with UE DRX and CG}
+
+    Observation (14 features in [0, 1]):
+      [0] buffer occupancy          [1] head-of-line delay / PDB
+      [2] recent arrival rate       [3] inter-arrival burstiness
+      [4] instantaneous SINR        [5] SINR moving average
+      [6] CG idle ratio (last window)   [7] PRB waste ratio (last window)
+      [8] UE active ratio (last window) [9] gNB active ratio (last window)
+      [10] recent HARQ NACK rate
+      [11] arrival probability next slot  [12] arrival probability over the next window
+      [13] expected arrival bytes over the next window
+    Features 11-13 are history-based estimates unless `ForecasterAugmentedEnv`
+    replaces them with neural forecasts.
+    """
+
+    metadata = {"render_modes": ["ansi"]}
+
+    def __init__(
+        self,
+        config: Optional[EnvConfig] = None,
+        traffic_overrides: Optional[Dict[str, Any]] = None,
+        seed: Optional[int] = None,
+        render_mode: Optional[str] = None,
+    ) -> None:
+        super().__init__()
+        self.cfg = config or EnvConfig()
+        self.render_mode = render_mode
+        self._initial_seed = seed
+        traffic_params = dict(self.cfg.traffic_params)
+        traffic_params.update(traffic_overrides or {})
+
+        self.sim = CellSimulator(
+            scheduler=self.cfg.scheduler,
+            power=self.cfg.power,
+            traffic_specs=[(self.cfg.traffic_profile, traffic_params)],
+            channel_configs=[self.cfg.channel],
+            arrival_window_slots=self.cfg.arrival_window_slots,
+        )
+        self.mac = self.sim.mac
+        self.tracker = self.sim.tracker
+
+        sched = self.cfg.scheduler
+        self.action_space = spaces.MultiDiscrete(
+            [
+                len(sched.cg_period_choices),
+                len(sched.cg_prb_choices),
+                len(sched.cg_mcs_choices),
+                len(sched.cg_rep_choices),
+                len(sched.drx_cycle_choices),
+                2,
+            ]
+        )
+        self.observation_space = spaces.Box(low=0.0, high=1.0, shape=(OBS_DIM,), dtype=np.float32)
+        self._last_window: Optional[WindowResult] = None
+        self._last_action: Optional[np.ndarray] = None
+
+    @property
+    def current_slot(self) -> int:
+        return self.sim.slot
+
+    def reset(
+        self,
+        *,
+        seed: Optional[int] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        if seed is None and self._initial_seed is not None:
+            seed = self._initial_seed
+        self._initial_seed = None
+        super().reset(seed=seed)
+        self.sim.reset(seed=int(self.np_random.integers(0, 2**31 - 1)))
+        self._last_window = None
+        self._last_action = None
+        return self._get_obs(), {}
+
+    def decode_action(self, action: np.ndarray) -> Dict[str, Any]:
+        """Map a MultiDiscrete action to physical CG / DRX / Cell-DTX parameters."""
+        act = np.asarray(action, dtype=np.int64).reshape(-1)
+        sched = self.cfg.scheduler
+        return {
+            "cg_period_slots": int(sched.cg_period_choices[act[0]]),
+            "cg_prbs": int(sched.cg_prb_choices[act[1]]),
+            "cg_mcs": int(sched.cg_mcs_choices[act[2]]),
+            "cg_repetitions": int(sched.cg_rep_choices[act[3]]),
+            "drx_cycle_slots": int(sched.drx_cycle_choices[act[4]]),
+            "cell_dtx": bool(act[5]) and self.cfg.cell_dtx_control,
+        }
+
+    def _apply_action(self, action: np.ndarray) -> None:
+        params = self.decode_action(action)
+        if params["cg_period_slots"] > 0:
+            mac_action: Dict[str, Any] = {
+                "cg_active": True,
+                "periodicity_slots": params["cg_period_slots"],
+                "num_prbs": params["cg_prbs"],
+                "mcs_index": params["cg_mcs"],
+                "repetitions": params["cg_repetitions"],
+            }
+        else:
+            mac_action = {"cg_active": False}
+        mac_action["drx_cycle_slots"] = params["drx_cycle_slots"]
+        self.mac.apply_ai_action(0, mac_action)
+
+        if params["cell_dtx"]:
+            cycle = params["drx_cycle_slots"] or self.cfg.default_cell_dtx_cycle_slots
+            on_slots = self.cfg.scheduler.drx_config_for_cycle(cycle).on_duration_slots
+            self.mac.configure_cell_dtx(
+                CellDTXConfig(enabled=True, cycle_slots=cycle, on_slots=on_slots, align_to_cg=True)
+            )
+        else:
+            self.mac.configure_cell_dtx(CellDTXConfig(enabled=False))
+
+    def step(
+        self, action: np.ndarray
+    ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        act = np.asarray(action, dtype=np.int64).reshape(-1)
+        self._apply_action(act)
+        self._last_action = act.copy()
+
+        window = self.sim.run_window(self.cfg.decision_interval_slots)
+        self._last_window = window
+        reward, terms = self._compute_reward(window)
+
+        terminated = False
+        truncated = self.sim.slot >= self.cfg.episode_slots
+        info: Dict[str, Any] = {
+            "arrived_bytes": float(window.cell["arrived_bytes"]),
+            "buffer_bytes": float(self.mac.ues[0].buffer_bytes),
+            "slot_arrived_bytes": window.slot_arrived_bytes[0],
+            "slot_buffer_bytes": window.slot_buffer_bytes[0],
+            "reward_terms": terms,
+        }
+        if truncated:
+            info["episode_summary"] = self.tracker.summary()
+        return self._get_obs(), reward, terminated, truncated, info
+
+    def _compute_reward(self, window: WindowResult) -> Tuple[float, Dict[str, float]]:
+        """Multi-objective reward balancing throughput, QoS latency, energy, and CG waste."""
+        cfg = self.cfg
+        w = cfg.reward_weights
+        rec = window.cell
+        slots = float(window.slots)
+        slot_ms = cfg.scheduler.slot_duration_ms
+
+        delays = rec["completed_packet_delays_slots"]
+        mean_delay = float(np.mean(delays)) if delays else 0.0
+        hol_delay = float(self.mac.ues[0].head_of_line_delay_slots)
+        finished = rec["completed_packets"] + rec["dropped_packets"]
+        wasted_prbs = (
+            rec["cg_prbs_wasted_idle"]
+            + rec["cg_prbs_wasted_partial"]
+            + rec["cg_prbs_wasted_rep"]
+        )
+        terms = {
+            "throughput": rec["delivered_bytes"] / cfg.throughput_norm_bytes,
+            "latency": min(2.0, max(mean_delay, hol_delay) / self.sim.pdb_slots(0)),
+            "drop": rec["dropped_packets"] / finished if finished > 0 else 0.0,
+            "ue_energy": rec["ue_energy_mj"]
+            / (slots * cfg.power.ue_max_slot_energy_mj(slot_ms)),
+            "gnb_energy": rec["gnb_energy_mj"]
+            / (slots * cfg.power.gnb_max_slot_energy_mj(cfg.scheduler.total_prbs, slot_ms)),
+            "cg_idle": rec["cg_occasions_idle"] / slots,
+            "prb_waste": wasted_prbs / (slots * cfg.scheduler.total_prbs),
+            "signaling": rec["pdcch_dci_count"] / slots,
+        }
+        reward = (
+            w.w_throughput * terms["throughput"]
+            - w.w_latency * terms["latency"]
+            - w.w_drop * terms["drop"]
+            - w.w_ue_energy * terms["ue_energy"]
+            - w.w_gnb_energy * terms["gnb_energy"]
+            - w.w_cg_idle * terms["cg_idle"]
+            - w.w_prb_waste * terms["prb_waste"]
+            - w.w_signaling * terms["signaling"]
+        )
+        return float(reward), {k: float(v) for k, v in terms.items()}
+
+    def _get_obs(self) -> np.ndarray:
+        cfg = self.cfg
+        ue = self.mac.ues[0]
+        tel = self.sim.telemetry[0]
+        window = self._last_window
+
+        cg_idle = prb_waste = ue_active = gnb_active = 0.0
+        if window is not None:
+            rec = window.cell
+            occasions = rec["cg_occasions_total"]
+            allocated = rec["cg_prbs_allocated"]
+            if occasions > 0:
+                cg_idle = rec["cg_occasions_idle"] / occasions
+            if allocated > 0:
+                prb_waste = 1.0 - rec["cg_prbs_utilized"] / allocated
+            ue_active = rec["ue_awake_slots"] / window.slots
+            gnb_active = window.cell_active_slots / window.slots
+
+        p_next, p_horizon, exp_bytes = tel.heuristic_forecast(cfg.decision_interval_slots)
+        obs = np.array(
+            [
+                ue.buffer_bytes / cfg.buffer_norm_bytes,
+                ue.head_of_line_delay_slots / self.sim.pdb_slots(0),
+                tel.window_bytes / cfg.arrival_norm_bytes,
+                tel.burstiness,
+                sinr_to_obs(tel.sinr_db),
+                sinr_to_obs(tel.sinr_avg_db),
+                cg_idle,
+                prb_waste,
+                ue_active,
+                gnb_active,
+                tel.nack_rate,
+                p_next,
+                p_horizon,
+                exp_bytes / cfg.forecast_bytes_norm,
+            ],
+            dtype=np.float32,
+        )
+        return np.clip(obs, 0.0, 1.0)
+
+    def render(self) -> Optional[str]:
+        if self.render_mode != "ansi":
+            return None
+        state = self.mac.get_state_summary(self.sim.slot)
+        return (
+            f"slot={self.sim.slot} buffer={state['buffer_bytes']:.0f}B "
+            f"hol={state['hol_delay_slots']:.0f} cg_active={bool(state['cg_active'])} "
+            f"ue_awake={bool(state['ue_awake'])} cell_active={bool(state['cell_active'])}"
+        )
+
+
+class ForecasterAugmentedEnv(gym.Wrapper):
+    """
+    Wraps ``NRPuschCgDrxEnv`` to replace the history-based arrival estimates in
+    features 11..13 of the observation with neural forecasts.
+
+    `forecaster` must provide ``reset_buffer()``, ``observe_slot(arrived_bytes,
+    buffer_bytes)`` and ``predict_next()`` returning ``next_slot_prob``,
+    ``horizon_peak_prob`` and ``expected_horizon_bytes`` (see
+    ``TrafficForecasterService``).
+    """
+
+    def __init__(self, env: NRPuschCgDrxEnv, forecaster: Any) -> None:
+        super().__init__(env)
+        self.forecaster = forecaster
+        self._bytes_norm = float(env.cfg.forecast_bytes_norm)
+
+    def reset(self, **kwargs: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
+        obs, info = self.env.reset(**kwargs)
+        self.forecaster.reset_buffer()
+        return self._augment_obs(obs), info
+
+    def step(self, action: np.ndarray) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        for arrived, buffered in zip(info["slot_arrived_bytes"], info["slot_buffer_bytes"]):
+            self.forecaster.observe_slot(arrived_bytes=arrived, buffer_bytes=buffered)
+        return self._augment_obs(obs), reward, terminated, truncated, info
+
+    def _augment_obs(self, obs: np.ndarray) -> np.ndarray:
+        pred = self.forecaster.predict_next()
+        out = obs.copy()
+        out[11] = float(np.clip(pred["next_slot_prob"], 0.0, 1.0))
+        out[12] = float(np.clip(pred["horizon_peak_prob"], 0.0, 1.0))
+        out[13] = float(np.clip(pred["expected_horizon_bytes"] / self._bytes_norm, 0.0, 1.0))
+        return out

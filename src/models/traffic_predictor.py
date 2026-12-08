@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+
+"""
+GRU and Temporal Convolutional Network (TCN) Traffic Arrival Predictors
+for AI-Assisted 5G NR PUSCH Configured Grant & DTX/DRX Scheduling.
+
+Provides lightweight, low-latency sequence models suitable for O-RAN
+Near-RT RIC xApp inference (< 1 ms per forward pass) to forecast:
+  1. Multi-horizon packet arrival probability p_arr(t + 1 ... t + H)
+  2. Expected arrival byte volume B_hat(t + 1 ... t + H)
+  3. Estimated inter-arrival jitter / burstiness index
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, TensorDataset
+
+
+@dataclass
+class PredictorConfig:
+    """Hyperparameters for the traffic arrival forecaster."""
+
+    architecture: str = "gru"  # "gru" or "tcn"
+    history_len: int = 32  # Lookback window W in slots
+    horizon: int = 8  # Multi-step forecast horizon H in slots
+    input_dim: int = 5  # Features per slot
+    hidden_dim: int = 32  # Hidden channels / GRU units
+    num_layers: int = 2  # Stacked layers / TCN residual blocks
+    kernel_size: int = 3  # Causal conv kernel size (for TCN)
+    dropout: float = 0.1
+    learning_rate: float = 1e-3
+    weight_decay: float = 1e-4
+
+
+# =====================================================================
+# 1. Feature Engineering & Online History Buffer
+# =====================================================================
+
+
+class SlotFeatureBuffer:
+    """
+    Maintains a fixed-length rolling window of per-slot traffic features
+    for real-time inference inside the Gymnasium environment or xApp.
+
+    Per-slot feature vector (dim = 5):
+      [0] log1p(arrived_bytes) / 10.0         : Normalized arrival volume
+      [1] arrival_indicator (0.0 or 1.0)      : Binary arrival event flag
+      [2] slots_since_last_arrival / 40.0     : Normalized inter-arrival elapsed time
+      [3] buffer_occupancy_bytes / 100000.0   : Normalized RLC queue depth
+      [4] sin(2 * pi * (slot % 40) / 40.0)    : Sub-frame/periodicity phase encoding
+    """
+
+    def __init__(self, history_len: int = 32, period_ref: int = 40):
+        self.history_len = history_len
+        self.period_ref = max(1, period_ref)
+        self._buffer: deque[np.ndarray] = deque(maxlen=history_len)
+        self._slots_since_arrival: int = 0
+        self.reset()
+
+    def reset(self) -> None:
+        self._buffer.clear()
+        self._slots_since_arrival = 0
+        zero_feat = np.zeros(5, dtype=np.float32)
+        for _ in range(self.history_len):
+            self._buffer.append(zero_feat.copy())
+
+    def update(
+        self,
+        slot_idx: int,
+        arrived_bytes: int,
+        buffer_bytes: int,
+    ) -> np.ndarray:
+        """Push the latest slot observation and return updated (W, 5) window."""
+        arrived_flag = 1.0 if arrived_bytes > 0 else 0.0
+        if arrived_bytes > 0:
+            self._slots_since_arrival = 0
+        else:
+            self._slots_since_arrival += 1
+
+        feat = np.array(
+            [
+                np.log1p(float(arrived_bytes)) / 10.0,
+                arrived_flag,
+                min(self._slots_since_arrival / float(self.period_ref), 3.0),
+                min(float(buffer_bytes) / 100_000.0, 2.0),
+                np.sin(2.0 * np.pi * (slot_idx % self.period_ref) / float(self.period_ref)),
+            ],
+            dtype=np.float32,
+        )
+        self._buffer.append(feat)
+        return self.get_window()
+
+    def get_window(self) -> np.ndarray:
+        """Return array of shape (history_len, 5)."""
+        return np.stack(list(self._buffer), axis=0)
+
+
+# =====================================================================
+# 2. Neural Network Architectures (GRU & Causal TCN)
+# =====================================================================
+
+
+class GRUTrafficPredictor(nn.Module):
+    """
+    Lightweight 2-layer GRU sequence model with dual prediction heads:
+      - Arrival probability head (logits for H future slots)
+      - Expected byte volume head (normalized log-bytes for H future slots)
+    """
+
+    def __init__(self, cfg: PredictorConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.gru = nn.GRU(
+            input_size=cfg.input_dim,
+            hidden_size=cfg.hidden_dim,
+            num_layers=cfg.num_layers,
+            batch_first=True,
+            dropout=cfg.dropout if cfg.num_layers > 1 else 0.0,
+        )
+        self.norm = nn.LayerNorm(cfg.hidden_dim)
+        self.prob_head = nn.Sequential(
+            nn.Linear(cfg.hidden_dim, cfg.hidden_dim),
+            nn.GELU(),
+            nn.Linear(cfg.hidden_dim, cfg.horizon),
+        )
+        self.size_head = nn.Sequential(
+            nn.Linear(cfg.hidden_dim, cfg.hidden_dim),
+            nn.GELU(),
+            nn.Linear(cfg.hidden_dim, cfg.horizon),
+        )
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            x: Tensor of shape (B, W, F)
+        Returns:
+            arrival_logits: Tensor of shape (B, H)
+            norm_log_bytes: Tensor of shape (B, H)
+        """
+        out, _ = self.gru(x)
+        h_last = self.norm(out[:, -1, :])
+        arrival_logits = self.prob_head(h_last)
+        norm_log_bytes = F.softplus(self.size_head(h_last))
+        return arrival_logits, norm_log_bytes
+
+
+class CausalConv1d(nn.Module):
+    """1D convolution padded strictly on the left to guarantee zero future leakage."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        dilation: int = 1,
+    ):
+        super().__init__()
+        self.pad = (kernel_size - 1) * dilation
+        self.conv = nn.Conv1d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            dilation=dilation,
+            padding=0,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_padded = F.pad(x, (self.pad, 0))
+        return self.conv(x_padded)
+
+
+class TCNResidualBlock(nn.Module):
+    """Dilated causal residual block with weight-normalized convolutions."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        dilation: int,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.conv1 = CausalConv1d(in_channels, out_channels, kernel_size, dilation)
+        self.norm1 = nn.BatchNorm1d(out_channels)
+        self.drop1 = nn.Dropout(dropout)
+
+        self.conv2 = CausalConv1d(out_channels, out_channels, kernel_size, dilation)
+        self.norm2 = nn.BatchNorm1d(out_channels)
+        self.drop2 = nn.Dropout(dropout)
+
+        self.downsample = (
+            nn.Conv1d(in_channels, out_channels, kernel_size=1)
+            if in_channels != out_channels
+            else nn.Identity()
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = self.downsample(x)
+        out = self.drop1(F.gelu(self.norm1(self.conv1(x))))
+        out = self.drop2(F.gelu(self.norm2(self.conv2(out))))
+        return F.gelu(out + residual)
+
+
+class TCNTrafficPredictor(nn.Module):
+    """
+    Dilated Causal Temporal Convolutional Network (TCN) for parallelizable,
+    deterministic-latency uplink packet arrival forecasting.
+    """
+
+    def __init__(self, cfg: PredictorConfig):
+        super().__init__()
+        self.cfg = cfg
+        layers: List[nn.Module] = []
+        in_ch = cfg.input_dim
+        for i in range(cfg.num_layers):
+            dilation = 2 ** i
+            layers.append(
+                TCNResidualBlock(
+                    in_channels=in_ch,
+                    out_channels=cfg.hidden_dim,
+                    kernel_size=cfg.kernel_size,
+                    dilation=dilation,
+                    dropout=cfg.dropout,
+                )
+            )
+            in_ch = cfg.hidden_dim
+
+        self.network = nn.Sequential(*layers)
+        self.prob_head = nn.Linear(cfg.hidden_dim, cfg.horizon)
+        self.size_head = nn.Linear(cfg.hidden_dim, cfg.horizon)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            x: Tensor of shape (B, W, F)
+        Returns:
+            arrival_logits: Tensor of shape (B, H)
+            norm_log_bytes: Tensor of shape (B, H)
+        """
+        # Transpose to (B, F, W) for Conv1d
+        z = x.transpose(1, 2)
+        z = self.network(z)
+        z_last = z[:, :, -1]
+        arrival_logits = self.prob_head(z_last)
+        norm_log_bytes = F.softplus(self.size_head(z_last))
+        return arrival_logits, norm_log_bytes
+
+
+def build_predictor(cfg: PredictorConfig) -> nn.Module:
+    """Factory returning either GRUTrafficPredictor or TCNTrafficPredictor."""
+    arch = cfg.architecture.lower().strip()
+    if arch == "gru":
+        return GRUTrafficPredictor(cfg)
+    if arch == "tcn":
+        return TCNTrafficPredictor(cfg)
+    raise ValueError(f"Unsupported predictor architecture: {cfg.architecture}")
+
+
+# =====================================================================
+# 3. Training & Real-Time Inference Wrapper
+# =====================================================================
+
+
+class TrafficForecasterService:
+    """
+    End-to-end trainer and inference wrapper that converts raw slot arrival
+    traces into supervised windows, trains the GRU/TCN model, and outputs
+    compact feature summaries for the DRL scheduler observation vector.
+    """
+
+    def __init__(self, cfg: Optional[PredictorConfig] = None, device: str = "cpu"):
+        self.cfg = cfg or PredictorConfig()
+        self.device = torch.device(device)
+        self.model = build_predictor(self.cfg).to(self.device)
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=self.cfg.learning_rate,
+            weight_decay=self.cfg.weight_decay,
+        )
+
+    def build_dataset_from_trace(
+        self,
+        arrived_bytes_trace: np.ndarray,
+        buffer_bytes_trace: Optional[np.ndarray] = None,
+        period_ref: int = 40,
+    ) -> TensorDataset:
+        """
+        Construct sliding-window (X, Y_prob, Y_size) tensors from a 1D slot trace.
+        """
+        num_slots = len(arrived_bytes_trace)
+        if buffer_bytes_trace is None:
+            buffer_bytes_trace = np.zeros_like(arrived_bytes_trace)
+
+        buf = SlotFeatureBuffer(history_len=self.cfg.history_len, period_ref=period_ref)
+        features_all = np.zeros((num_slots, self.cfg.input_dim), dtype=np.float32)
+
+        for t in range(num_slots):
+            win = buf.update(
+                slot_idx=t,
+                arrived_bytes=int(arrived_bytes_trace[t]),
+                buffer_bytes=int(buffer_bytes_trace[t]),
+            )
+            features_all[t] = win[-1]
+
+        W = self.cfg.history_len
+        H = self.cfg.horizon
+        X_list, Y_prob_list, Y_size_list = [], [], []
+
+        for t in range(W, num_slots - H):
+            X_list.append(features_all[t - W : t])
+            future_bytes = arrived_bytes_trace[t : t + H].astype(np.float32)
+            Y_prob_list.append((future_bytes > 0).astype(np.float32))
+            Y_size_list.append(np.log1p(future_bytes) / 10.0)
+
+        X_tensor = torch.tensor(np.array(X_list), dtype=torch.float32)
+        Y_prob_tensor = torch.tensor(np.array(Y_prob_list), dtype=torch.float32)
+        Y_size_tensor = torch.tensor(np.array(Y_size_list), dtype=torch.float32)
+        return TensorDataset(X_tensor, Y_prob_tensor, Y_size_tensor)
+
+    def train(
+        self,
+        dataset: TensorDataset,
+        epochs: int = 15,
+        batch_size: int = 128,
+        pos_weight: float = 4.0,
+    ) -> Dict[str, List[float]]:
+        """
+        Train the predictor using weighted BCE loss for sparse packet arrivals
+        and Smooth L1 loss for arrival byte volume.
+        """
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+        bce_loss_fn = nn.BCEWithLogitsLoss(
+            pos_weight=torch.tensor([pos_weight], device=self.device)
+        )
+        size_loss_fn = nn.SmoothL1Loss()
+
+        history: Dict[str, List[float]] = {"total_loss": [], "prob_loss": [], "size_loss": []}
+        self.model.train()
+
+        for _ in range(epochs):
+            ep_total, ep_prob, ep_size, batches = 0.0, 0.0, 0.0, 0
+            for x_b, y_prob_b, y_size_b in loader:
+                x_b = x_b.to(self.device)
+                y_prob_b = y_prob_b.to(self.device)
+                y_size_b = y_size_b.to(self.device)
+
+                self.optimizer.zero_grad()
+                logits, pred_size = self.model(x_b)
+
+                loss_prob = bce_loss_fn(logits, y_prob_b)
+                # Compute size regression loss primarily on slots with arrivals
+                mask = (y_prob_b > 0.5).float()
+                if mask.sum() > 0:
+                    loss_size = size_loss_fn(pred_size * mask, y_size_b * mask)
+                else:
+                    loss_size = size_loss_fn(pred_size, y_size_b)
+
+                loss = loss_prob + 0.5 * loss_size
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                self.optimizer.step()
+
+                ep_total += float(loss.item())
+                ep_prob += float(loss_prob.item())
+                ep_size += float(loss_size.item())
+                batches += 1
+
+            denom = max(1, batches)
+            history["total_loss"].append(ep_total / denom)
+            history["prob_loss"].append(ep_prob / denom)
+            history["size_loss"].append(ep_size / denom)
+
+        return history
+
+    @torch.no_grad()
+    def predict_next(self, window: np.ndarray) -> Dict[str, np.ndarray | float]:
+        """
+        Run single-sample inference from a (W, 5) feature window.
+
+        Returns:
+            - arrival_probs: (H,) probability of packet arrival per future slot
+            - expected_bytes: (H,) predicted arrival bytes per future slot
+            - next_slot_prob: float, p_arr(t + 1)
+            - horizon_peak_prob: float, max_{k=1..H} p_arr(t + k)
+            - expected_horizon_bytes: float, sum_{k=1..H} E[bytes(t + k)]
+        """
+        self.model.eval()
+        x = torch.tensor(window[None, :, :], dtype=torch.float32, device=self.device)
+        logits, norm_log_bytes = self.model(x)
+
+        probs = torch.sigmoid(logits).squeeze(0).cpu().numpy()
+        raw_bytes = np.expm1(np.clip(norm_log_bytes.squeeze(0).cpu().numpy() * 10.0, 0.0, 15.0))
+        expected_bytes = probs * raw_bytes
+
+        return {
+            "arrival_probs": probs,
+            "expected_bytes": expected_bytes,
+            "next_slot_prob": float(probs[0]),
+            "horizon_peak_prob": float(np.max(probs)),
+            "expected_horizon_bytes": float(np.sum(expected_bytes)),
+        }
+
+    def save(self, path: str) -> None:
+        torch.save({"cfg": self.cfg, "state_dict": self.model.state_dict()}, path)
+
+    @classmethod
+    def load(cls, path: str, device: str = "cpu") -> "TrafficForecasterService":
+        ckpt = torch.load(path, map_location=device, weights_only=False)
+        service = cls(cfg=ckpt["cfg"], device=device)
+        service.model.load_state_dict(ckpt["state_dict"])
+        service.model.eval()
+        return service
+
+
+if __name__ == "__main__":
+    # Quick standalone sanity check on synthetic periodic-jittered arrivals
+    rng = np.random.default_rng(42)
+    sim_slots = 4000
+    trace = np.zeros(sim_slots, dtype=np.int32)
+    for base in range(20, sim_slots - 10, 40):
+        jitter = int(np.clip(rng.normal(0, 2.0), -4, 4))
+        trace[base + jitter] = int(rng.integers(12_000, 28_000))
+
+    for arch_name in ("gru", "tcn"):
+        config = PredictorConfig(architecture=arch_name, history_len=32, horizon=8)
+        svc = TrafficForecasterService(config)
+        ds = svc.build_dataset_from_trace(trace, period_ref=40)
+        hist = svc.train(ds, epochs=5, batch_size=64)
+        sample_win, _, _ = ds[100]
+        pred = svc.predict_next(sample_win.numpy())
+        print(
+            f"[{arch_name.upper()}] Final Loss: {hist['total_loss'][-1]:.4f} | "
+            f"Peak Horizon Prob: {pred['horizon_peak_prob']:.3f} | "
+            f"Expected Horizon Bytes: {pred['expected_horizon_bytes']:.1f}"
+        )

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+
+"""README baseline 4: queue-threshold rule-based scheduler."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+
+from src.agents.baseline import BaseSchedulerPolicy
+from src.env.mac_scheduler import SchedulerConfig
+
+
+class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
+    """
+    Activates CG Type 2 while the queue depth exceeds a threshold and shortens
+    the DRX cycle as an exponential moving average (EMA) of arrivals grows.
+
+    CG stays active for `hold_steps` decisions after the queue last exceeded
+    the threshold so a burst is not cut off between packets.
+    """
+
+    def __init__(
+        self,
+        queue_threshold: float = 0.02,
+        ema_alpha: float = 0.3,
+        hold_steps: int = 3,
+        cg_period_slots: int = 4,
+        cg_prbs: int = 16,
+        cg_mcs: int = 10,
+        scheduler: Optional[SchedulerConfig] = None,
+    ) -> None:
+        super().__init__(name="Queue-Threshold", scheduler=scheduler)
+        self.queue_threshold = queue_threshold
+        self.ema_alpha = ema_alpha
+        self.hold_steps = hold_steps
+        self.cg_period_slots = cg_period_slots
+        self.cg_prbs = cg_prbs
+        self.cg_mcs = cg_mcs
+        self._arrival_ema = 0.0
+        self._hold = 0
+
+    def reset(self) -> None:
+        self._arrival_ema = 0.0
+        self._hold = 0
+
+    def predict(
+        self, observation: np.ndarray, deterministic: bool = True
+    ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
+        obs = np.asarray(observation, dtype=np.float32)
+        queue = float(obs[0])
+        arrival = float(obs[2])
+        self._arrival_ema += self.ema_alpha * (arrival - self._arrival_ema)
+
+        if queue > self.queue_threshold:
+            self._hold = self.hold_steps
+        elif self._hold > 0:
+            self._hold -= 1
+        cg_period = self.cg_period_slots if self._hold > 0 else 0
+
+        # More arrivals -> shorter DRX cycle (the UE stays reachable for grants)
+        if self._arrival_ema > 0.4:
+            drx_cycle = 8
+        elif self._arrival_ema > 0.15:
+            drx_cycle = 16
+        elif self._arrival_ema > 0.05:
+            drx_cycle = 32
+        else:
+            drx_cycle = 64
+        return self._action(cg_period, self.cg_prbs, self.cg_mcs, 1, drx_cycle, True), None

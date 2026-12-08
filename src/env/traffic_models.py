@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+
+"""
+5G NR Uplink Traffic Models for Configured Grant & DTX/DRX Simulation.
+
+Implements realistic 3GPP TR 38.838 (XR), 3GPP TS 22.104 (IIoT), and Bursty
+Markov-Modulated Poisson Process (MMPP) traffic generators with per-packet
+delay budgets and jitter modeling.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+
+@dataclass
+class Packet:
+    """Represents a single uplink SDAP/PDCP SDU waiting in the UE RLC buffer."""
+    packet_id: int
+    arrival_slot: int
+    size_bytes: int
+    remaining_bytes: int
+    pdb_slots: int  # Packet Delay Budget in slots
+    traffic_class: str = "generic"
+
+    @property
+    def is_delivered(self) -> bool:
+        return self.remaining_bytes <= 0
+
+    def age_slots(self, current_slot: int) -> int:
+        return current_slot - self.arrival_slot
+
+    def is_expired(self, current_slot: int) -> bool:
+        return self.age_slots(current_slot) > self.pdb_slots
+
+
+class BaseTrafficGenerator:
+    """Abstract base class for slot-level uplink packet arrival models."""
+
+    profile: str = "generic"
+    pdb_ms: float = 10.0
+
+    def __init__(self, slot_duration_ms: float = 0.5, seed: Optional[int] = None) -> None:
+        self.slot_duration_ms = slot_duration_ms
+        self.rng = np.random.default_rng(seed)
+        self._next_packet_id = 0
+
+    def reset(self, seed: Optional[int] = None) -> None:
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+        self._next_packet_id = 0
+
+    def _create_packet(
+        self,
+        slot: int,
+        size_bytes: int,
+        pdb_ms: float,
+        traffic_class: str,
+    ) -> Packet:
+        pdb_slots = max(1, int(np.ceil(pdb_ms / self.slot_duration_ms)))
+        pkt = Packet(
+            packet_id=self._next_packet_id,
+            arrival_slot=slot,
+            size_bytes=int(max(1, size_bytes)),
+            remaining_bytes=int(max(1, size_bytes)),
+            pdb_slots=pdb_slots,
+            traffic_class=traffic_class,
+        )
+        self._next_packet_id += 1
+        return pkt
+
+    def step(self, slot: int) -> List[Packet]:
+        """Generate packets arriving during the given slot."""
+        raise NotImplementedError
+
+
+class XRTrafficGenerator(BaseTrafficGenerator):
+    """
+    3GPP TR 38.838 Extended Reality (XR) / Cloud Gaming Uplink Model.
+
+    Models quasi-periodic pose/control/video-feedback frames with truncated
+    Gaussian network/encoder jitter and log-normal/truncated-normal frame sizes.
+    """
+
+    profile = "xr"
+
+    def __init__(
+        self,
+        fps: float = 60.0,
+        mean_frame_bytes: int = 1200,
+        std_frame_bytes: int = 350,
+        min_frame_bytes: int = 200,
+        max_frame_bytes: int = 4000,
+        jitter_std_ms: float = 2.0,
+        jitter_clip_ms: float = 4.0,
+        pdb_ms: float = 10.0,
+        slot_duration_ms: float = 0.5,
+        seed: Optional[int] = None,
+    ) -> None:
+        super().__init__(slot_duration_ms=slot_duration_ms, seed=seed)
+        self.fps = fps
+        self.frame_period_ms = 1000.0 / fps
+        self.mean_frame_bytes = mean_frame_bytes
+        self.std_frame_bytes = std_frame_bytes
+        self.min_frame_bytes = min_frame_bytes
+        self.max_frame_bytes = max_frame_bytes
+        self.jitter_std_ms = jitter_std_ms
+        self.jitter_clip_ms = jitter_clip_ms
+        self.pdb_ms = pdb_ms
+
+        self._next_frame_idx = 0
+        self._scheduled_arrival_slot = 0
+        self._phase_offset_ms = 0.0
+        self.reset(seed)
+
+    def reset(self, seed: Optional[int] = None) -> None:
+        super().reset(seed)
+        self._next_frame_idx = 0
+        self._phase_offset_ms = float(self.rng.uniform(0.0, self.frame_period_ms))
+        self._schedule_next_frame()
+
+    def _schedule_next_frame(self) -> None:
+        nominal_ms = self._phase_offset_ms + self._next_frame_idx * self.frame_period_ms
+        jitter_ms = float(
+            np.clip(
+                self.rng.normal(0.0, self.jitter_std_ms),
+                -self.jitter_clip_ms,
+                self.jitter_clip_ms,
+            )
+        )
+        arrival_ms = max(0.0, nominal_ms + jitter_ms)
+        self._scheduled_arrival_slot = int(np.floor(arrival_ms / self.slot_duration_ms))
+
+    def step(self, slot: int) -> List[Packet]:
+        arrivals: List[Packet] = []
+        while slot >= self._scheduled_arrival_slot:
+            size = int(
+                np.clip(
+                    self.rng.normal(self.mean_frame_bytes, self.std_frame_bytes),
+                    self.min_frame_bytes,
+                    self.max_frame_bytes,
+                )
+            )
+            arrivals.append(
+                self._create_packet(
+                    slot=slot,
+                    size_bytes=size,
+                    pdb_ms=self.pdb_ms,
+                    traffic_class="xr_uplink",
+                )
+            )
+            self._next_frame_idx += 1
+            self._schedule_next_frame()
+        return arrivals
+
+
+class IIoTTrafficGenerator(BaseTrafficGenerator):
+    """
+    3GPP TS 22.104 Industrial IoT (IIoT) Deterministic Control Traffic Model.
+
+    Models periodic sensor/actuator telemetry with fixed payload sizes, tight
+    packet delay budgets, and optional sporadic alarm bursts.
+    """
+
+    profile = "iiot"
+
+    def __init__(
+        self,
+        period_ms: float = 5.0,
+        payload_bytes: int = 128,
+        pdb_ms: float = 5.0,
+        alarm_prob_per_slot: float = 0.002,
+        alarm_payload_bytes: int = 640,
+        alarm_pdb_ms: float = 3.0,
+        slot_duration_ms: float = 0.5,
+        seed: Optional[int] = None,
+    ) -> None:
+        super().__init__(slot_duration_ms=slot_duration_ms, seed=seed)
+        self.period_slots = max(1, int(round(period_ms / slot_duration_ms)))
+        self.payload_bytes = payload_bytes
+        self.pdb_ms = pdb_ms
+        self.alarm_prob_per_slot = alarm_prob_per_slot
+        self.alarm_payload_bytes = alarm_payload_bytes
+        self.alarm_pdb_ms = alarm_pdb_ms
+        self._offset_slot = 0
+        self.reset(seed)
+
+    def reset(self, seed: Optional[int] = None) -> None:
+        super().reset(seed)
+        self._offset_slot = int(self.rng.integers(0, self.period_slots))
+
+    def step(self, slot: int) -> List[Packet]:
+        arrivals: List[Packet] = []
+        if (slot - self._offset_slot) % self.period_slots == 0:
+            arrivals.append(
+                self._create_packet(
+                    slot=slot,
+                    size_bytes=self.payload_bytes,
+                    pdb_ms=self.pdb_ms,
+                    traffic_class="iiot_periodic",
+                )
+            )
+        if self.alarm_prob_per_slot > 0.0 and self.rng.random() < self.alarm_prob_per_slot:
+            arrivals.append(
+                self._create_packet(
+                    slot=slot,
+                    size_bytes=self.alarm_payload_bytes,
+                    pdb_ms=self.alarm_pdb_ms,
+                    traffic_class="iiot_alarm",
+                )
+            )
+        return arrivals
+
+
+class MMPPBurstyTrafficGenerator(BaseTrafficGenerator):
+    """
+    2-State Markov-Modulated Poisson Process (MMPP) for Bursty Mobile/AI Traffic.
+
+    Alternates between a low-activity IDLE/BACKGROUND state (0) and a high-activity
+    BURST state (1), directly stressing Configured Grant resource waste when bursts
+    subside unexpectedly.
+    """
+
+    profile = "mmpp"
+
+    def __init__(
+        self,
+        lambda_low_per_slot: float = 0.02,
+        lambda_high_per_slot: float = 0.65,
+        p_low_to_high: float = 0.015,
+        p_high_to_low: float = 0.08,
+        mean_packet_bytes: int = 512,
+        pdb_ms: float = 20.0,
+        slot_duration_ms: float = 0.5,
+        seed: Optional[int] = None,
+    ) -> None:
+        super().__init__(slot_duration_ms=slot_duration_ms, seed=seed)
+        self.lambda_low = lambda_low_per_slot
+        self.lambda_high = lambda_high_per_slot
+        self.p_01 = p_low_to_high
+        self.p_10 = p_high_to_low
+        self.mean_packet_bytes = mean_packet_bytes
+        self.pdb_ms = pdb_ms
+        self.state = 0  # 0 = Low, 1 = Burst
+
+    def reset(self, seed: Optional[int] = None) -> None:
+        super().reset(seed)
+        self.state = 0
+
+    def step(self, slot: int) -> List[Packet]:
+        if self.state == 0:
+            if self.rng.random() < self.p_01:
+                self.state = 1
+        else:
+            if self.rng.random() < self.p_10:
+                self.state = 0
+
+        lam = self.lambda_high if self.state == 1 else self.lambda_low
+        num_packets = int(self.rng.poisson(lam))
+        arrivals: List[Packet] = []
+        for _ in range(num_packets):
+            size = int(np.clip(self.rng.exponential(self.mean_packet_bytes), 64, 3000))
+            arrivals.append(
+                self._create_packet(
+                    slot=slot,
+                    size_bytes=size,
+                    pdb_ms=self.pdb_ms,
+                    traffic_class="mmpp_burst",
+                )
+            )
+        return arrivals
+
+
+def build_traffic_generator(
+    profile: str = "xr",
+    slot_duration_ms: float = 0.5,
+    seed: Optional[int] = None,
+    overrides: Optional[Dict[str, Any]] = None,
+) -> BaseTrafficGenerator:
+    """Factory helper to instantiate a traffic generator by profile name."""
+    params = dict(overrides or {})
+    params["slot_duration_ms"] = slot_duration_ms
+    params["seed"] = seed
+
+    profile_key = profile.lower().strip()
+    if profile_key == "xr":
+        return XRTrafficGenerator(**params)
+    if profile_key == "iiot":
+        return IIoTTrafficGenerator(**params)
+    if profile_key in ("mmpp", "bursty"):
+        return MMPPBurstyTrafficGenerator(**params)
+    raise ValueError(f"Unknown traffic profile '{profile}'. Expected 'xr', 'iiot', or 'mmpp'.")
+
+
+def generate_arrival_trace(generator: BaseTrafficGenerator, num_slots: int) -> np.ndarray:
+    """Run a generator for `num_slots` slots and return the arrived bytes per slot."""
+    trace = np.zeros(num_slots, dtype=np.float32)
+    for slot in range(num_slots):
+        trace[slot] = sum(p.size_bytes for p in generator.step(slot))
+    return trace

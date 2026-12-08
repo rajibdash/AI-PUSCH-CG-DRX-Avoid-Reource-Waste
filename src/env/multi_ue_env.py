@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+
+"""
+Shared-Carrier Multi-UE Gymnasium Environment for Joint CG & DTX/DRX Scheduling.
+
+Several UEs with heterogeneous traffic (XR, IIoT, bursty MMPP) and channel
+quality share one carrier. The agent configures a Configured Grant and C-DRX
+profile per UE plus one cell-level Cell-DTX/DRX period. Overlapping CG
+reservations beyond the carrier bandwidth are resolved by QoS priority and
+counted as PRB collisions.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Optional, Tuple
+
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+from src.env.mac_scheduler import SchedulerConfig
+from src.env.nr_pusch_env import CellSimulator, WindowResult, sinr_to_obs
+from src.env.phy_channel import MAX_MCS_INDEX, ChannelConfig, PowerModelConfig, select_mcs
+
+PER_UE_OBS_DIM = 14
+CELL_OBS_DIM = 6
+MULTI_UE_CG_PRB_CHOICES = (0, 4, 8, 16, 24, 36, 48)
+
+
+def default_multi_ue_scheduler() -> SchedulerConfig:
+    """Scheduler codebooks for the multi-UE action space (PRB index 0 allocates nothing)."""
+    return SchedulerConfig(cg_prb_choices=MULTI_UE_CG_PRB_CHOICES)
+
+
+@dataclass
+class UEProfileConfig:
+    """Traffic, QoS priority and channel quality of one UE."""
+
+    ue_id: int = 0
+    traffic_type: str = "xr"               # "xr", "iiot" or "mmpp"
+    priority_weight: float = 1.0
+    mean_sinr_db: float = 14.0
+    traffic_params: Dict[str, Any] = field(default_factory=dict)
+
+
+def default_ue_fleet() -> List[UEProfileConfig]:
+    """Heterogeneous default fleet: 2 XR, 2 IIoT and 2 bursty MMPP UEs."""
+    specs = [
+        ("xr", 1.5, 16.0),
+        ("xr", 1.5, 12.0),
+        ("iiot", 2.0, 14.0),
+        ("iiot", 2.0, 10.0),
+        ("mmpp", 0.8, 15.0),
+        ("mmpp", 0.8, 9.0),
+    ]
+    return [
+        UEProfileConfig(ue_id=i, traffic_type=t, priority_weight=w, mean_sinr_db=s)
+        for i, (t, w, s) in enumerate(specs)
+    ]
+
+
+@dataclass
+class MultiUERewardWeights:
+    """Cell-level multi-objective reward weights."""
+
+    w_throughput: float = 1.0
+    w_delay: float = 0.8
+    w_violation: float = 3.0
+    w_ue_energy: float = 0.35
+    w_gnb_energy: float = 0.25
+    w_cg_idle: float = 1.2
+    w_prb_waste: float = 0.9
+    w_prb_collision: float = 1.5
+    w_signaling: float = 0.1
+
+
+@dataclass
+class MultiUEEnvConfig:
+    """Configuration of the shared-carrier multi-UE environment."""
+
+    episode_slots: int = 2000
+    decision_interval_slots: int = 20
+    total_carrier_prbs: int = 106
+    cell_dtx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
+    cell_dtx_on_ratio: float = 0.25
+    ue_profiles: List[UEProfileConfig] = field(default_factory=default_ue_fleet)
+    scheduler: SchedulerConfig = field(default_factory=default_multi_ue_scheduler)
+    power: PowerModelConfig = field(default_factory=PowerModelConfig)
+    reward_weights: MultiUERewardWeights = field(default_factory=MultiUERewardWeights)
+    channel: ChannelConfig = field(default_factory=ChannelConfig)  # mean SINR set per UE
+    seed: Optional[int] = None
+
+    buffer_norm_bytes: float = 16000.0
+    arrival_window_slots: int = 100
+    throughput_norm_bytes: float = 4000.0
+    forecast_bytes_norm: float = 8000.0
+
+
+class MultiUENRPuschEnv(gym.Env):
+    """
+    Multi-UE environment on a shared carrier.
+
+    Action Space (MultiDiscrete): for each of the K UEs, five indices into the
+    `SchedulerConfig` codebooks, followed by one cell-level index:
+      per UE: [cg_period_idx, cg_prb_idx, cg_rep_idx, mcs_offset_idx, drx_profile_idx]
+      cell  : [cell_dtx_period_idx] into `cell_dtx_period_choices` (0 = always on)
+    A CG period or PRB choice of 0 deactivates CG for that UE. The MCS is the
+    link-adapted MCS for the UE's average SINR plus the selected offset.
+
+    Observation: K x 14 per-UE features followed by 6 cell features, all in [0, 1].
+      per UE: 0 buffer, 1 head-of-line delay / PDB, 2 arrival-rate EMA, 3 SINR,
+              4 HARQ NACK-rate EMA, 5 pending HARQ retransmissions, 6 DRX active
+              ratio, 7 CG idle ratio, 8 PRB waste ratio, 9 DG fallback ratio,
+              10 priority weight, 11-13 arrival forecast (next slot probability,
+              next-window probability, expected next-window bytes)
+      cell  : PRB load, PRB collision ratio, cell active ratio, mean buffer,
+              max head-of-line delay, CG-reserved PRB fraction
+    """
+
+    metadata = {"render_modes": []}
+
+    def __init__(self, config: Optional[MultiUEEnvConfig] = None) -> None:
+        super().__init__()
+        self.cfg = config or MultiUEEnvConfig()
+        if not self.cfg.ue_profiles:
+            raise ValueError("MultiUEEnvConfig.ue_profiles must contain at least one UE")
+        self.num_ues = len(self.cfg.ue_profiles)
+        self.per_ue_obs_dim = PER_UE_OBS_DIM
+        self.cell_obs_dim = CELL_OBS_DIM
+        self._initial_seed = self.cfg.seed
+
+        self.sched = replace(
+            self.cfg.scheduler,
+            total_prbs=self.cfg.total_carrier_prbs,
+            cell_dtx_period_choices=tuple(self.cfg.cell_dtx_period_choices),
+            cell_dtx_on_ratio=self.cfg.cell_dtx_on_ratio,
+        )
+        weights = [p.priority_weight for p in self.cfg.ue_profiles]
+        self._max_priority = max(weights)
+        self._weight_share = np.asarray(weights, dtype=np.float64) / float(np.sum(weights))
+
+        self.sim = CellSimulator(
+            scheduler=self.sched,
+            power=self.cfg.power,
+            traffic_specs=[(p.traffic_type, dict(p.traffic_params)) for p in self.cfg.ue_profiles],
+            channel_configs=[
+                replace(self.cfg.channel, mean_sinr_db=p.mean_sinr_db)
+                for p in self.cfg.ue_profiles
+            ],
+            priority_weights=weights,
+            arrival_window_slots=self.cfg.arrival_window_slots,
+        )
+        self.mac = self.sim.mac
+        self.tracker = self.sim.tracker
+
+        per_ue_nvec = [
+            len(self.sched.cg_period_choices),
+            len(self.sched.cg_prb_choices),
+            len(self.sched.cg_rep_choices),
+            len(self.sched.mcs_offset_choices),
+            len(self.sched.drx_profile_choices),
+        ]
+        self.action_space = spaces.MultiDiscrete(
+            per_ue_nvec * self.num_ues + [len(self.sched.cell_dtx_period_choices)]
+        )
+        obs_dim = self.num_ues * PER_UE_OBS_DIM + CELL_OBS_DIM
+        self.observation_space = spaces.Box(low=0.0, high=1.0, shape=(obs_dim,), dtype=np.float32)
+        self._last_window: Optional[WindowResult] = None
+
+    def reset(
+        self,
+        *,
+        seed: Optional[int] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        if seed is None and self._initial_seed is not None:
+            seed = self._initial_seed
+        self._initial_seed = None
+        super().reset(seed=seed)
+        self.sim.reset(seed=int(self.np_random.integers(0, 2**31 - 1)))
+        self._last_window = None
+        return self._get_obs(), {}
+
+    def decode_action(self, action: np.ndarray) -> Dict[str, Any]:
+        """Map a flat MultiDiscrete action to per-UE and cell-level parameters."""
+        act = np.asarray(action, dtype=np.int64).reshape(-1)
+        sched = self.sched
+        per_ue = []
+        for k in range(self.num_ues):
+            p, b, r, m, d = act[5 * k : 5 * k + 5]
+            on_slots, cycle_slots = sched.drx_profile_choices[d]
+            per_ue.append(
+                {
+                    "cg_period_slots": int(sched.cg_period_choices[p]),
+                    "cg_prbs": int(sched.cg_prb_choices[b]),
+                    "cg_repetitions": int(sched.cg_rep_choices[r]),
+                    "mcs_offset": int(sched.mcs_offset_choices[m]),
+                    "drx_on_slots": int(on_slots),
+                    "drx_cycle_slots": int(cycle_slots),
+                }
+            )
+        return {
+            "per_ue": per_ue,
+            "cell_dtx_period_slots": int(sched.cell_dtx_period_choices[act[-1]]),
+        }
+
+    def _link_adapted_mcs(self, ue_id: int, num_prbs: int, repetitions: int, offset: int) -> int:
+        channel_cfg = self.sim.channels[ue_id].cfg
+        sinr = self.sim.telemetry[ue_id].sinr_avg_db
+        if num_prbs > channel_cfg.power_limited_prbs:
+            sinr -= 10.0 * np.log10(num_prbs / channel_cfg.power_limited_prbs)
+        mcs = select_mcs(sinr, self.sched.dg_target_bler, repetitions) + offset
+        return int(np.clip(mcs, 0, MAX_MCS_INDEX))
+
+    def _apply_action(self, action: np.ndarray) -> None:
+        params = self.decode_action(action)
+        for k, ue_params in enumerate(params["per_ue"]):
+            if ue_params["cg_period_slots"] > 0 and ue_params["cg_prbs"] > 0:
+                mac_action: Dict[str, Any] = {
+                    "cg_active": True,
+                    "periodicity_slots": ue_params["cg_period_slots"],
+                    "num_prbs": ue_params["cg_prbs"],
+                    "repetitions": ue_params["cg_repetitions"],
+                    "mcs_index": self._link_adapted_mcs(
+                        k, ue_params["cg_prbs"], ue_params["cg_repetitions"], ue_params["mcs_offset"]
+                    ),
+                }
+            else:
+                mac_action = {"cg_active": False}
+            mac_action["drx_cycle_slots"] = ue_params["drx_cycle_slots"]
+            if ue_params["drx_cycle_slots"] > 0:
+                mac_action["on_duration_slots"] = ue_params["drx_on_slots"]
+            self.mac.apply_ai_action(k, mac_action)
+        self.mac.configure_cell_dtx(
+            self.sched.cell_dtx_config_for_period(params["cell_dtx_period_slots"])
+        )
+
+    def step(
+        self, action: np.ndarray
+    ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        self._apply_action(np.asarray(action, dtype=np.int64).reshape(-1))
+        window = self.sim.run_window(self.cfg.decision_interval_slots)
+        self._last_window = window
+        reward, terms = self._compute_reward(window)
+
+        terminated = False
+        truncated = self.sim.slot >= self.cfg.episode_slots
+        info: Dict[str, Any] = {"reward_terms": terms}
+        if truncated:
+            info["episode_summary"] = self.episode_summary()
+        return self._get_obs(), reward, terminated, truncated, info
+
+    def episode_summary(self) -> Dict[str, Any]:
+        """Cell-level KPIs plus a per-UE breakdown."""
+        summary: Dict[str, Any] = dict(self.tracker.summary())
+        per_ue = []
+        for profile, tracker in zip(self.cfg.ue_profiles, self.sim.ue_trackers):
+            entry: Dict[str, Any] = {
+                "ue_id": profile.ue_id,
+                "traffic_type": profile.traffic_type,
+                "priority_weight": profile.priority_weight,
+            }
+            entry.update(tracker.summary())
+            per_ue.append(entry)
+        summary["per_ue"] = per_ue
+        return summary
+
+    def _compute_reward(self, window: WindowResult) -> Tuple[float, Dict[str, float]]:
+        cfg = self.cfg
+        w = cfg.reward_weights
+        slots = float(window.slots)
+        slot_ms = self.sched.slot_duration_ms
+        cell = window.cell
+
+        throughput = delay = violation = 0.0
+        for k, rec in enumerate(window.per_ue):
+            share = self._weight_share[k]
+            delays = rec["completed_packet_delays_slots"]
+            mean_delay = float(np.mean(delays)) if delays else 0.0
+            hol = float(self.mac.ues[k].head_of_line_delay_slots)
+            finished = rec["completed_packets"] + rec["dropped_packets"]
+            throughput += share * rec["delivered_bytes"] / cfg.throughput_norm_bytes
+            delay += share * min(2.0, max(mean_delay, hol) / self.sim.pdb_slots(k))
+            if finished > 0:
+                violation += share * (rec["dropped_packets"] + rec["late_packets"]) / finished
+
+        wasted_prbs = (
+            cell["cg_prbs_wasted_idle"] + cell["cg_prbs_wasted_partial"] + cell["cg_prbs_wasted_rep"]
+        )
+        requested = cell["cg_prbs_requested"]
+        terms = {
+            "throughput": throughput,
+            "delay": delay,
+            "violation": violation,
+            "ue_energy": cell["ue_energy_mj"]
+            / (slots * self.num_ues * cfg.power.ue_max_slot_energy_mj(slot_ms)),
+            "gnb_energy": cell["gnb_energy_mj"]
+            / (slots * cfg.power.gnb_max_slot_energy_mj(self.sched.total_prbs, slot_ms)),
+            "cg_idle": cell["cg_occasions_idle"] / (slots * self.num_ues),
+            "prb_waste": wasted_prbs / (slots * self.sched.total_prbs),
+            "prb_collision": cell["cg_prbs_collided"] / requested if requested > 0 else 0.0,
+            "signaling": cell["pdcch_dci_count"] / (slots * self.num_ues),
+        }
+        reward = (
+            w.w_throughput * terms["throughput"]
+            - w.w_delay * terms["delay"]
+            - w.w_violation * terms["violation"]
+            - w.w_ue_energy * terms["ue_energy"]
+            - w.w_gnb_energy * terms["gnb_energy"]
+            - w.w_cg_idle * terms["cg_idle"]
+            - w.w_prb_waste * terms["prb_waste"]
+            - w.w_prb_collision * terms["prb_collision"]
+            - w.w_signaling * terms["signaling"]
+        )
+        return float(reward), {k: float(v) for k, v in terms.items()}
+
+    def _get_obs(self) -> np.ndarray:
+        cfg = self.cfg
+        window = self._last_window
+        horizon = cfg.decision_interval_slots
+        features: List[float] = []
+        buffers: List[float] = []
+        hols: List[float] = []
+
+        for k in range(self.num_ues):
+            ue = self.mac.ues[k]
+            tel = self.sim.telemetry[k]
+            drx_active = cg_idle = prb_waste = dg_fallback = 0.0
+            if window is not None:
+                rec = window.per_ue[k]
+                drx_active = rec["ue_awake_slots"] / window.slots
+                if rec["cg_occasions_total"] > 0:
+                    cg_idle = rec["cg_occasions_idle"] / rec["cg_occasions_total"]
+                if rec["cg_prbs_allocated"] > 0:
+                    prb_waste = 1.0 - rec["cg_prbs_utilized"] / rec["cg_prbs_allocated"]
+                if rec["payload_bytes_transmitted"] > 0:
+                    dg_fallback = rec["dg_payload_bytes"] / rec["payload_bytes_transmitted"]
+            p_next, p_horizon, exp_bytes = tel.heuristic_forecast(horizon)
+            buffer_norm = ue.buffer_bytes / cfg.buffer_norm_bytes
+            hol_norm = ue.head_of_line_delay_slots / self.sim.pdb_slots(k)
+            buffers.append(buffer_norm)
+            hols.append(hol_norm)
+            features.extend(
+                [
+                    buffer_norm,
+                    hol_norm,
+                    tel.arrival_ema / cfg.throughput_norm_bytes,
+                    sinr_to_obs(tel.sinr_avg_db),
+                    tel.nack_rate,
+                    ue.harq_retx_count / max(1, self.sched.max_harq_retx),
+                    drx_active,
+                    cg_idle,
+                    prb_waste,
+                    dg_fallback,
+                    ue.priority_weight / self._max_priority,
+                    p_next,
+                    p_horizon,
+                    exp_bytes / cfg.forecast_bytes_norm,
+                ]
+            )
+
+        prb_load = collision = cell_active = cg_reserved = 0.0
+        if window is not None:
+            cell = window.cell
+            capacity = window.slots * self.sched.total_prbs
+            prb_load = (cell["cg_prbs_allocated"] + cell["dg_prbs_allocated"]) / capacity
+            cg_reserved = cell["cg_prbs_allocated"] / capacity
+            if cell["cg_prbs_requested"] > 0:
+                collision = cell["cg_prbs_collided"] / cell["cg_prbs_requested"]
+            cell_active = window.cell_active_slots / window.slots
+        features.extend(
+            [prb_load, collision, cell_active, float(np.mean(buffers)), max(hols), cg_reserved]
+        )
+        return np.clip(np.asarray(features, dtype=np.float32), 0.0, 1.0)
