@@ -271,11 +271,14 @@ ai-pusch-cg-drx-scheduler/
 │   └── train_ppo.yaml            # Hyperparameters for GRU predictor & PPO agent
 ├── src/                          # Each package below also has an empty __init__.py
 │   ├── __init__.py
+│   ├── agents/
+|   │   └── baseline.py           # Single-UE baselines (DG-Only, Static CG, CG+DRX, Heuristic)
 │   ├── env/
-│   │   ├── nr_pusch_env.py       # Gymnasium environment (step, reset, state/reward calculation)
+│   │   ├── nr_pusch_env.py       # Single UE Gymnasium environment (step, reset, state/reward calculation)
 │   │   ├── mac_scheduler.py      # 3GPP CG Type 1/2, DG fallback, BSR & HARQ state machine
 │   │   ├── drx_controller.py     # UE C-DRX & Rel-18 Cell-DTX/DRX timer logic
 │   │   ├── phy_channel.py        # Uplink SINR fading, TBS lookup, BLER curves & power model
+|   |   ├── multi_ue_env.py       # Shared carrier multi UE Gymnasium environment
 │   │   └── traffic_models.py     # XR, IIoT, MMPP bursty & multi-UE traffic generators
 │   ├── models/
 │   │   ├── traffic_predictor.py  # PyTorch GRU/TCN arrival & burst size predictor
@@ -286,16 +289,20 @@ ai-pusch-cg-drx-scheduler/
 │   │   └── heuristic_sched.py    # Queue-threshold rule-based baseline
 │   └── utils/
 │       ├── metrics.py            # KPI & CG waste trackers (idle ratio, PRB waste, tail latency)
+|       ├── plot_multi_ue.py      # Multi-UE CG waste, collision, QoS & heatmap visualizer
+|       ├── plotting.py           # Single-UE CG waste & Pareto frontier visualizer
 │       └── visualizer.py         # Latency CDF, Pareto plots & slot-level Gantt trace plotter
 ├── scripts/
 │   ├── train_predictor.py        # Pre-train traffic predictor on offline traces
 │   ├── train_rl.py               # Train PPO agent in nr_pusch_env
 │   └── evaluate.py               # Run benchmarks & generate comparison plots
-└── tests/
-    ├── __init__.py
-    ├── test_drx_timers.py        # Unit tests for 3GPP C-DRX & Cell-DTX state transitions
-    ├── test_cg_waste.py          # Unit tests verifying CG waste & TBS padding calculations
-    └── test_env_step.py          # Gymnasium API compliance & determinism tests
+├── tests/
+|   ├── __init__.py
+|   ├── test_drx_timers.py        # Unit tests for 3GPP C-DRX & Cell-DTX state transitions
+|   ├── test_cg_waste.py          # Unit tests verifying CG waste & TBS padding calculations
+|   └── test_env_step.py          # Gymnasium API compliance & determinism tests
+├── train_multi_ue.py             # Multi-UE baseline benchmark & PPO training runner
+└── train_ppo.py                  # Single-UE YAML-driven benchmark & PPO training runner
 
 ```
 
