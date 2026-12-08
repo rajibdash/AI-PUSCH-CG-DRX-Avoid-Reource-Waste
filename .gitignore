@@ -158,6 +158,8 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+# src/env is the simulator package, not a virtualenv
+!/src/env/
 
 # Conda environments
 conda-meta/

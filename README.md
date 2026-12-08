@@ -269,7 +269,8 @@ ai-pusch-cg-drx-scheduler/
 │   ├── traffic_xr.yaml           # XR 60/120fps jittered traffic configuration
 │   ├── traffic_iiot.yaml         # Deterministic URLLC/IIoT traffic configuration
 │   └── train_ppo.yaml            # Hyperparameters for GRU predictor & PPO agent
-├── src/
+├── src/                          # Each package below also has an empty __init__.py
+│   ├── __init__.py
 │   ├── env/
 │   │   ├── nr_pusch_env.py       # Gymnasium environment (step, reset, state/reward calculation)
 │   │   ├── mac_scheduler.py      # 3GPP CG Type 1/2, DG fallback, BSR & HARQ state machine
@@ -291,6 +292,7 @@ ai-pusch-cg-drx-scheduler/
 │   ├── train_rl.py               # Train PPO agent in nr_pusch_env
 │   └── evaluate.py               # Run benchmarks & generate comparison plots
 └── tests/
+    ├── __init__.py
     ├── test_drx_timers.py        # Unit tests for 3GPP C-DRX & Cell-DTX state transitions
     ├── test_cg_waste.py          # Unit tests verifying CG waste & TBS padding calculations
     └── test_env_step.py          # Gymnasium API compliance & determinism tests
