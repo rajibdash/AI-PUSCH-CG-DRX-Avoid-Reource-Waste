@@ -341,7 +341,7 @@ def build_multi_ue_config(
     )
 
     power_cfg = PowerModelConfig(
-        ue_tx_mw=float(pwr.get("ue_tx_mw", 280.0)),
+        ue_tx_base_mw=float(pwr.get("ue_tx_mw", 280.0)),
         ue_rx_pdcch_mw=float(pwr.get("ue_rx_pdcch_mw", 95.0)),
         ue_light_sleep_mw=float(pwr.get("ue_light_sleep_mw", 12.0)),
         ue_deep_sleep_mw=float(pwr.get("ue_deep_sleep_mw", 1.5)),
@@ -477,8 +477,7 @@ def print_multi_ue_comparison_table(results: Dict[str, Dict[str, Any]]) -> None:
         f"{'Policy':<22} | {'Reward':>8} | {'CG Idle%':>8} | {'PRB Eff%':>8} | "
         f"{'Collis%':>7} | {'P99(ms)':>7} | {'Viol%':>6} | {'UE mJ/MB':>8} | {'gNB mJ/MB':>9}"
     )
-    print("
-" + "=" * len(header))
+    print("=" * len(header))
     print("MULTI-UE 5G NR PUSCH CG + DTX/DRX BENCHMARK SUMMARY")
     print("=" * len(header))
     print(header)
@@ -496,8 +495,7 @@ def print_multi_ue_comparison_table(results: Dict[str, Dict[str, Any]]) -> None:
             f"{m.get('ue_energy_mj_per_mb', 0.0):>8.2f} | "
             f"{m.get('gnb_energy_mj_per_mb', 0.0):>9.2f}"
         )
-    print("=" * len(header) + "
-")
+    print("=" * len(header))
 
 
 # =====================================================================
