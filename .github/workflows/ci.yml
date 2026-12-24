@@ -32,8 +32,9 @@ jobs:
       OMP_NUM_THREADS: 1         # Small networks run faster on a single thread
       MPLBACKEND: Agg            # Draw figures without a display
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      # This repository uses SHA-256 commit IDs, which checkout supports from v6 on.
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
