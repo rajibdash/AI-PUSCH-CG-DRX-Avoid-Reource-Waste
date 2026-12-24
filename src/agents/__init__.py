@@ -1,3 +1,7 @@
 #!/usr/bin/env python3
 
-""" Author: Rajib Dash """
+"""
+Rule-based single-UE scheduling policies.
+
+Author: Rajib Dash
+"""

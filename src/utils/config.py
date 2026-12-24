@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+
+"""
+YAML configuration loading shared by the training, evaluation and predictor scripts.
+
+The files in ``configs/`` are merged in order, then optional user files, then CLI
+overrides. Section keys must match the dataclass fields they configure: unknown
+keys raise ``ValueError`` so a misspelled parameter cannot be silently ignored.
+
+Author: Rajib Dash
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import MISSING, fields
+from pathlib import Path
+from typing import Any, Dict, Iterable, Optional, Sequence, Type, TypeVar
+
+import yaml
+
+from src.env.mac_scheduler import PowerModelConfig, SchedulerConfig
+from src.env.multi_ue_env import MultiUEEnvConfig, MultiUERewardWeights, UEProfileConfig
+from src.env.nr_pusch_env import EnvConfig, RewardWeights
+from src.env.phy_channel import ChannelConfig
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG_FILES = tuple(
+    REPO_ROOT / "configs" / name
+    for name in (
+        "env_default.yaml",
+        "traffic_xr.yaml",
+        "traffic_iiot.yaml",
+        "traffic_mmpp.yaml",
+        "train_ppo.yaml",
+    )
+)
+
+SECTIONS = (
+    "simulation", "traffic", "channel", "scheduler", "power", "reward_weights",
+    "multi_ue", "predictor", "ppo", "ppo_multi_ue",
+)
+# Keys of `simulation` that steer the scripts rather than the environment.
+RUN_KEYS = ("seed", "eval_episodes", "output_dir")
+# Keys of `multi_ue` handled explicitly in build_multi_ue_config().
+_MULTI_UE_SPECIAL = ("cg_prb_choices", "reward_weights", "ue_profiles")
+
+T = TypeVar("T")
+
+
+def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Return `base` updated recursively with `override`; lists are replaced."""
+    merged = deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
+def load_config(extra_files: Optional[Iterable[str | Path]] = None) -> Dict[str, Any]:
+    """Merge the default YAML files with optional `extra_files` (later files win)."""
+    cfg: Dict[str, Any] = {}
+    for path in (*DEFAULT_CONFIG_FILES, *(extra_files or ())):
+        path = Path(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Configuration file not found: {path}")
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: expected a mapping of sections at the top level")
+        _check_keys(data, SECTIONS, str(path))
+        cfg = deep_merge(cfg, data)
+    return cfg
+
+
+def _check_keys(data: Dict[str, Any], allowed: Iterable[str], where: str) -> None:
+    """Raise ValueError if `data` has keys outside `allowed`."""
+    unknown = sorted(set(data) - set(allowed))
+    if unknown:
+        raise ValueError(f"Unknown key(s) {unknown} in {where}; expected {sorted(allowed)}")
+
+
+def _to_tuple(value: Any) -> Any:
+    """Convert (nested) YAML lists to the tuples used by the dataclasses."""
+    return tuple(_to_tuple(v) for v in value) if isinstance(value, (list, tuple)) else value
+
+
+def section_to_dataclass(cls: Type[T], section: Optional[Dict[str, Any]], where: str, **extra: Any) -> T:
+    """Instantiate dataclass `cls` from a YAML section, rejecting unknown keys."""
+    section = dict(section or {})
+    defaults = {f.name: f.default for f in fields(cls)}  # type: ignore[arg-type]
+    _check_keys(section, defaults, where)
+    kwargs: Dict[str, Any] = {}
+    for key, value in section.items():
+        default = defaults[key]
+        if default is not MISSING and isinstance(default, float) and value is not None:
+            value = float(value)  # PyYAML reads "3e-4" as a string and "10" as an int
+        kwargs[key] = _to_tuple(value)
+    kwargs.update(extra)
+    return cls(**kwargs)
+
+
+def _simulation_section(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the environment settings of `simulation`, without the script settings."""
+    return {k: v for k, v in cfg.get("simulation", {}).items() if k not in RUN_KEYS}
+
+
+def build_env_config(cfg: Dict[str, Any]) -> EnvConfig:
+    """Build the single-UE environment configuration."""
+    traffic = cfg.get("traffic", {})
+    profile = str(traffic.get("profile", "xr"))
+    return section_to_dataclass(
+        EnvConfig,
+        _simulation_section(cfg),
+        "simulation",
+        traffic_profile=profile,
+        traffic_params=dict(traffic.get(profile, {})),
+        channel=section_to_dataclass(ChannelConfig, cfg.get("channel"), "channel"),
+        scheduler=section_to_dataclass(SchedulerConfig, cfg.get("scheduler"), "scheduler"),
+        power=section_to_dataclass(PowerModelConfig, cfg.get("power"), "power"),
+        reward_weights=section_to_dataclass(
+            RewardWeights, cfg.get("reward_weights"), "reward_weights"
+        ),
+    )
+
+
+def build_multi_ue_config(cfg: Dict[str, Any], seed: Optional[int] = None) -> MultiUEEnvConfig:
+    """Build the shared-carrier multi-UE environment configuration."""
+    multi = dict(cfg.get("multi_ue", {}))
+    traffic = cfg.get("traffic", {})
+    special = {key: multi.pop(key) for key in _MULTI_UE_SPECIAL if key in multi}
+
+    scheduler_section = dict(cfg.get("scheduler", {}))
+    # A PRB choice of 0 must exist: the multi-UE action space uses it to disable CG.
+    scheduler_section["cg_prb_choices"] = special.get(
+        "cg_prb_choices", MultiUEEnvConfig().scheduler.cg_prb_choices
+    )
+    scheduler = section_to_dataclass(SchedulerConfig, scheduler_section, "scheduler")
+
+    shared = {
+        key: value
+        for key, value in _simulation_section(cfg).items()
+        if key in {f.name for f in fields(MultiUEEnvConfig)}
+    }
+    extra: Dict[str, Any] = {}
+    if "ue_profiles" in special:
+        profiles = []
+        for idx, spec in enumerate(special["ue_profiles"]):
+            spec = {"ue_id": idx, **spec}
+            kind = str(spec.get("traffic_type", "xr"))
+            params = {**traffic.get(kind, {}), **spec.pop("traffic_params", {})}
+            profiles.append(
+                section_to_dataclass(
+                    UEProfileConfig, spec, f"multi_ue.ue_profiles[{idx}]", traffic_params=params
+                )
+            )
+        extra["ue_profiles"] = profiles
+
+    return section_to_dataclass(
+        MultiUEEnvConfig,
+        {"total_carrier_prbs": scheduler.total_prbs, **shared, **multi},
+        "multi_ue",
+        scheduler=scheduler,
+        channel=section_to_dataclass(ChannelConfig, cfg.get("channel"), "channel"),
+        power=section_to_dataclass(PowerModelConfig, cfg.get("power"), "power"),
+        reward_weights=section_to_dataclass(
+            MultiUERewardWeights, special.get("reward_weights"), "multi_ue.reward_weights"
+        ),
+        seed=seed,
+        **extra,
+    )
+
+
+def apply_overrides(cfg: Dict[str, Any], overrides: Dict[Sequence[str], Any]) -> Dict[str, Any]:
+    """Set ``{("section", "key"): value}`` entries whose value is not None."""
+    merged = deepcopy(cfg)
+    for (section, key), value in overrides.items():
+        if value is not None:
+            merged.setdefault(section, {})[key] = value
+    return merged

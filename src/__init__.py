@@ -1,3 +1,7 @@
 #!/usr/bin/env python3
 
-""" Author: Rajib Dash """
+"""
+AI-assisted joint CG and DTX/DRX uplink scheduling simulator.
+
+Author: Rajib Dash
+"""

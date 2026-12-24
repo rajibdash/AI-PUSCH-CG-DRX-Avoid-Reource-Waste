@@ -1,3 +1,7 @@
 #!/usr/bin/env python3
 
-""" Author: Rajib Dash """
+"""
+Traffic predictor and PPO agent.
+
+Author: Rajib Dash
+"""

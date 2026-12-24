@@ -1,4 +1,8 @@
-"""Benchmark baselines for the single-UE CG + DTX/DRX scheduling environment."""
+"""
+Benchmark baselines for the single-UE CG + DTX/DRX scheduling environment.
+
+Author: Rajib Dash
+"""
 
 from __future__ import annotations
 

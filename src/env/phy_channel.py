@@ -8,6 +8,8 @@ Provides:
   - Time-correlated Rayleigh/Rician fading with bandwidth-dependent SINR
   - Logistic SINR-to-BLER curves with Chase-combining gain and link adaptation
   - UE / gNB power-state model used for energy accounting
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
@@ -96,6 +98,7 @@ def compute_bler(
 def select_mcs(sinr_db: float, target_bler: float = 0.1, num_combined: int = 1) -> int:
     """Link adaptation: highest MCS whose predicted BLER is at most `target_bler`."""
     target = float(np.clip(target_bler, BLER_FLOOR, BLER_CEIL))
+    # Invert the logistic BLER curve: SINR above the 50% point needed for the target.
     margin_db = np.log((1.0 - target) / target) / BLER_STEEPNESS_PER_DB
     effective = sinr_db + combining_gain_db(num_combined)
     mcs = np.floor((effective - margin_db - BLER_SNR_OFFSET_DB) / BLER_SNR_SLOPE_DB_PER_MCS + 1e-9)
@@ -127,12 +130,14 @@ class UplinkChannel:
     def __init__(
         self, config: Optional[ChannelConfig] = None, rng: Optional[np.random.Generator] = None
     ) -> None:
+        """Split unit channel power between line-of-sight and scatter by the K-factor."""
         self.cfg = config or ChannelConfig()
         self.rng = rng if rng is not None else np.random.default_rng()
         if self.cfg.rician_k_db is None:
             k_lin = 0.0
         else:
             k_lin = 10.0 ** (self.cfg.rician_k_db / 10.0)
+        # LoS and scatter powers sum to 1, so mean_sinr_db stays the average SINR.
         self._los = np.sqrt(k_lin / (k_lin + 1.0))
         self._scatter_scale = np.sqrt(1.0 / (k_lin + 1.0))
         self._scatter = 0j
@@ -140,13 +145,16 @@ class UplinkChannel:
         self.reset()
 
     def _draw_scatter(self) -> complex:
+        """Draw a unit-power complex Gaussian sample."""
         return complex(self.rng.normal(0.0, np.sqrt(0.5)), self.rng.normal(0.0, np.sqrt(0.5)))
 
     def _update_fading_db(self) -> None:
+        """Convert the current complex gain to a power gain in dB."""
         h = self._los + self._scatter_scale * self._scatter
         self.fading_db = float(10.0 * np.log10(max(abs(h) ** 2, 1e-6)))
 
     def reset(self, rng: Optional[np.random.Generator] = None) -> None:
+        """Draw a new independent fading state."""
         if rng is not None:
             self.rng = rng
         self._scatter = self._draw_scatter()
@@ -187,6 +195,9 @@ class PowerModelConfig:
     gnb_active_w: float = 180.0            # Cell active (PUSCH RX / blind CG detection)
     gnb_per_prb_w: float = 0.25            # PRB-proportional baseband processing
     gnb_micro_sleep_w: float = 45.0        # Cell-DTX/DRX micro-sleep
+    # Share of (active - micro-sleep) power drawn by the transmitter. Modeling
+    # assumption: the rest belongs to the receiver.
+    gnb_tx_power_share: float = 0.8
 
     def ue_tx_mw_at(self, tx_power_dbm: float) -> float:
         """UE power draw in a PUSCH slot: P_base,TX + alpha_PA * P_tx."""
@@ -198,6 +209,7 @@ class PowerModelConfig:
         return self.ue_tx_mw_at(self.ue_tx_power_dbm)
 
     def ue_state_power_mw(self, state: str, tx_power_dbm: Optional[float] = None) -> float:
+        """UE power draw in a state; TX assumes maximum power unless one is given."""
         if state == "TX":
             return self.ue_tx_mw if tx_power_dbm is None else self.ue_tx_mw_at(tx_power_dbm)
         if state == "ACTIVE":
@@ -213,15 +225,26 @@ class PowerModelConfig:
         return self.ue_state_power_mw(state, tx_power_dbm) * slot_duration_ms / 1000.0
 
     def gnb_slot_energy_mj(
-        self, cell_active: bool, processed_prbs: float, slot_duration_ms: float
+        self,
+        tx_active: bool,
+        rx_active: bool,
+        processed_prbs: float,
+        slot_duration_ms: float,
     ) -> float:
         """gNB energy for one slot (W x ms = mJ)."""
-        if not cell_active:
-            return self.gnb_micro_sleep_w * slot_duration_ms
-        return (self.gnb_active_w + self.gnb_per_prb_w * processed_prbs) * slot_duration_ms
+        awake_w = self.gnb_active_w - self.gnb_micro_sleep_w
+        power_w = self.gnb_micro_sleep_w
+        if tx_active:
+            power_w += self.gnb_tx_power_share * awake_w
+        if rx_active:
+            power_w += (1.0 - self.gnb_tx_power_share) * awake_w
+            power_w += self.gnb_per_prb_w * processed_prbs
+        return power_w * slot_duration_ms
 
     def ue_max_slot_energy_mj(self, slot_duration_ms: float) -> float:
+        """Largest UE energy per slot, used to normalize rewards."""
         return self.ue_tx_mw * slot_duration_ms / 1000.0
 
     def gnb_max_slot_energy_mj(self, total_prbs: int, slot_duration_ms: float) -> float:
+        """Largest gNB energy per slot, used to normalize rewards."""
         return (self.gnb_active_w + self.gnb_per_prb_w * total_prbs) * slot_duration_ms

@@ -5,8 +5,11 @@ UE Connected-mode DRX (C-DRX) and Rel-18 Cell-DTX/DRX timer logic (3GPP TS 38.32
 
 `UeDrxController` tracks drx-onDurationTimer, drx-InactivityTimer,
 drx-HARQ-RTT-TimerUL and drx-RetransmissionTimerUL for one UE and classifies
-each slot as ACTIVE, LIGHT_SLEEP or DEEP_SLEEP. `CellDtxController` models the
-periodic gNB active / non-active pattern.
+each slot as ACTIVE, LIGHT_SLEEP or DEEP_SLEEP. `CellPatternController` models one
+periodic gNB active / non-active pattern. The MAC uses two of them: Cell DTX for the
+downlink transmitter and Cell DRX for the uplink receiver.
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
@@ -32,18 +35,19 @@ class DRXConfig:
 
     @property
     def enabled(self) -> bool:
+        """True if the UE follows a DRX cycle."""
         return self.drx_cycle_slots > 0
 
 
 @dataclass
-class CellDTXConfig:
-    """Rel-18 Cell-DTX/DRX periodic active pattern at the gNB."""
+class CellPatternConfig:
+    """One Rel-18 Cell DTX or Cell DRX periodic active pattern at the gNB."""
 
     enabled: bool = False
     cycle_slots: int = 40
     offset_slots: int = 0
     on_slots: int = 8
-    # Keep the cell awake for configured CG occasions outside the periodic window.
+    # Cell DRX only: also receive CG occasions outside the periodic window.
     align_to_cg: bool = True
 
 
@@ -51,6 +55,7 @@ class UeDrxController:
     """Slot-level C-DRX state machine for a single UE."""
 
     def __init__(self, config: DRXConfig | None = None) -> None:
+        """Start awake with all timers stopped."""
         self.config = config or DRXConfig()
         self.on_duration_timer = 0
         self.inactivity_timer = 0
@@ -60,6 +65,7 @@ class UeDrxController:
         self.sleep_state = ACTIVE
 
     def reset(self) -> None:
+        """Stop all timers and return to the ACTIVE state."""
         self.on_duration_timer = 0
         self.inactivity_timer = 0
         self.rtt_timer_ul = 0
@@ -111,6 +117,7 @@ class UeDrxController:
         return self.sleep_state
 
     def _advance_timers(self) -> None:
+        """Count every running timer down by one slot."""
         if self.on_duration_timer > 0:
             self.on_duration_timer -= 1
         if self.inactivity_timer > 0:
@@ -134,13 +141,15 @@ class UeDrxController:
             self.retx_timer_ul = 0
 
 
-class CellDtxController:
-    """Periodic Cell-DTX/DRX active-window pattern at the gNB."""
+class CellPatternController:
+    """Periodic active-window pattern of the gNB transmitter or receiver."""
 
-    def __init__(self, config: CellDTXConfig | None = None) -> None:
-        self.config = config or CellDTXConfig()
+    def __init__(self, config: CellPatternConfig | None = None) -> None:
+        """Default to a disabled pattern (cell always on)."""
+        self.config = config or CellPatternConfig()
 
-    def reconfigure(self, config: CellDTXConfig) -> None:
+    def reconfigure(self, config: CellPatternConfig) -> None:
+        """Replace the pattern with a copy of `config`."""
         self.config = replace(config)
 
     def is_active(self, slot: int) -> bool:

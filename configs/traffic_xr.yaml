@@ -1,0 +1,12 @@
+# Author: Rajib Dash
+# Scenario A: XR / cloud gaming uplink (XRTrafficGenerator arguments).
+traffic:
+  xr:
+    fps: 60.0                # Use 120.0 for the 8.33 ms frame period
+    mean_frame_bytes: 1200
+    std_frame_bytes: 350
+    min_frame_bytes: 200
+    max_frame_bytes: 4000
+    jitter_std_ms: 2.0
+    jitter_clip_ms: 4.0
+    pdb_ms: 10.0

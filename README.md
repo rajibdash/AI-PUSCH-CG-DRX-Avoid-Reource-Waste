@@ -1,10 +1,58 @@
-## ai-pusch-cg-drx-scheduler
+# ai-pusch-cg-drx-scheduler
+
 AI-Assisted Joint Configured Grant (CG) &amp; DTX/DRX Uplink (PUSCH) Scheduling, reducing resource waste.
 
-### Focus and optimization
+## Focus and optimization
 
 **Target Standards:** 3GPP Rel-17 / Rel-18 (5G-Advanced) & Rel-19/6G AI-Native RAN  
 **Optimization Domain:** Uplink PUSCH Resource Allocation, Energy Efficiency, and Ultra-Reliable Low-Latency Communications/traffic (URLLC / XR / IIoT)
+
+## Quick Start
+
+```bash
+pip install -r requirements.txt
+python train_ppo.py --traffic xr --skip-ppo     # compare the baselines, no training
+python scripts/evaluate.py --traffic xr         # same, plus all figures
+python train_ppo.py --traffic xr                # train and benchmark the PPO agent
+```
+
+See [Installation](#10-installation) and [Usage](#11-usage) for details.
+
+## Table of Contents
+
+**Design**
+
+- [1. Executive Summary & Problem Statement](#1-executive-summary--problem-statement)
+- [2. Deep Dive: Configured Grant (CG) Resource Waste](#2-deep-dive-configured-grant-cg-resource-waste)
+- [3. System Architecture & 3GPP Protocol Model](#3-system-architecture--3gpp-protocol-model)
+- [4. Mathematical & MDP Formulation](#4-mathematical--mdp-formulation)
+- [5. Traffic Models & Simulation Scenarios](#5-traffic-models--simulation-scenarios)
+- [6. AI Architecture & Baseline Algorithms](#6-ai-architecture--baseline-algorithms)
+- [7. Evaluation Metrics & Expected Plots](#7-evaluation-metrics--expected-plots)
+
+**Repository and roadmap**
+
+- [8. GitHub Repository Structure](#8-github-repository-structure)
+- [9. Step-by-Step Implementation Roadmap (Draft) - Could be changed during implementation?](#9-step-by-step-implementation-roadmap-draft---could-be-changed-during-implementation)
+
+**Using the simulator**
+
+- [10. Installation](#10-installation)
+- [11. Usage](#11-usage)
+- [12. Configuration](#12-configuration)
+- [13. Environment Interface](#13-environment-interface)
+
+**Status and results**
+
+- [14. Implementation Status](#14-implementation-status)
+- [15. Benchmark Results](#15-benchmark-results)
+- [16. Testing](#16-testing)
+
+**Reference**
+
+- [17. Glossary](#17-glossary)
+- [18. References](#18-references)
+- [19. Author & License](#19-author--license)
 
 ---
 
@@ -50,7 +98,7 @@ CG resource waste manifests in four distinct physical and protocol-level mechani
    * **BSR Padding Overhead (Legacy/Non-Skip Mode):** If autonomous skipping is disabled, the UE must transmit a MAC PDU containing only a **Padding Buffer Status Report (Padding BSR)** using full transmit power and occupying all allocated PRBs with zero user payload.
 
 2. **Partial PRB Under-Utilization (Spatial / Payload Over-Provisioning):**
-   * **Mechanism:** A CG occasion is provisioned with a fixed Transport Block Size ($	ext{TBS}_{	ext{CG}}$) sized for peak packet bursts (e.g., I-frames in XR or emergency telemetry). When smaller packets arrive (e.g., P-frames or keep-alive messages), the MAC layer fills the remaining transport block capacity with **MAC padding bits**.
+   * **Mechanism:** A CG occasion is provisioned with a fixed Transport Block Size ($\text{TBS}_{\text{CG}}$) sized for peak packet bursts (e.g., I-frames in XR or emergency telemetry). When smaller packets arrive (e.g., P-frames or keep-alive messages), the MAC layer fills the remaining transport block capacity with **MAC padding bits**.
    * **Impact:** Spectrum efficiency drops sharply because every PRB in the CG allocation carries padded zeros while still generating inter-cell uplink interference across the full allocated bandwidth.
 
 3. **Unnecessary Repetitions & Conservative MCS Waste:**
@@ -58,7 +106,7 @@ CG resource waste manifests in four distinct physical and protocol-level mechani
    * **Impact:** When the UE is in good radio conditions (high SINR), transmitting 4 repetitions at QPSK consumes $4\times$ the time-frequency resources and $4\times$ the UE power amplifier energy needed for a single 64-QAM transmission.
 
 4. **Under-Provisioning Cascading Waste (CG + Dynamic Grant Double Overhead):**
-   * **Mechanism:** If the AI or static scheduler under-estimates a burst size ($	ext{TBS}_{	ext{CG}} < B_t$), the UE transmits what fits in the CG slot, appends a **Regular BSR** inside the MAC subheader, and must still wait for a **Dynamic Grant (PDCCH)** to clear the remaining queue.
+   * **Mechanism:** If the AI or static scheduler under-estimates a burst size ($\text{TBS}_{\text{CG}} < B_t$), the UE transmits what fits in the CG slot, appends a **Regular BSR** inside the MAC subheader, and must still wait for a **Dynamic Grant (PDCCH)** to clear the remaining queue.
    * **Impact:** The system suffers both the latency penalty of dynamic scheduling and the control-channel overhead of DCI signaling, negating the core benefit of CG.
 
 ### 2.3 Quantitative Metrics for CG Resource Waste
@@ -260,25 +308,26 @@ Your GitHub simulation repository should automatically generate the following ev
 ## 8. GitHub Repository Structure
 
 ```text
-
 ai-pusch-cg-drx-scheduler/
 ├── README.md                     # Project overview, installation, quickstart & results
-├── requirements.txt              # torch, gymnasium, numpy, scipy, matplotlib, pyyaml, tensorboard
+├── LICENSE                       # MIT License
+├── requirements.txt              # torch, gymnasium, stable-baselines3, numpy, scipy, matplotlib, pyyaml, tensorboard, pytest
 ├── configs/
 │   ├── env_default.yaml          # 3GPP numerology, PRB grid, power model & timer parameters
 │   ├── traffic_xr.yaml           # XR 60/120fps jittered traffic configuration
 │   ├── traffic_iiot.yaml         # Deterministic URLLC/IIoT traffic configuration
+│   ├── traffic_mmpp.yaml         # Bursty MMPP traffic configuration
 │   └── train_ppo.yaml            # Hyperparameters for GRU predictor & PPO agent
-├── src/                          # Each package below also has an empty __init__.py
+├── src/                          # Each package below also has an __init__.py
 │   ├── __init__.py
 │   ├── agents/
-|   │   └── baseline.py           # Single-UE baselines (DG-Only, Static CG, CG+DRX, Heuristic)
+│   │   └── baseline.py           # Single-UE baselines (DG-Only, Static CG, CG+DRX, Heuristic)
 │   ├── env/
 │   │   ├── nr_pusch_env.py       # Single UE Gymnasium environment (step, reset, state/reward calculation)
 │   │   ├── mac_scheduler.py      # 3GPP CG Type 1/2, DG fallback, BSR & HARQ state machine
 │   │   ├── drx_controller.py     # UE C-DRX & Rel-18 Cell-DTX/DRX timer logic
 │   │   ├── phy_channel.py        # Uplink SINR fading, TBS lookup, BLER curves & power model
-|   |   ├── multi_ue_env.py       # Shared carrier multi UE Gymnasium environment
+│   │   ├── multi_ue_env.py       # Shared carrier multi UE Gymnasium environment
 │   │   └── traffic_models.py     # XR, IIoT, MMPP bursty & multi-UE traffic generators
 │   ├── models/
 │   │   ├── traffic_predictor.py  # PyTorch GRU/TCN arrival & burst size predictor
@@ -288,22 +337,24 @@ ai-pusch-cg-drx-scheduler/
 │   │   ├── dynamic_grant.py      # Pure DG baseline
 │   │   └── heuristic_sched.py    # Queue-threshold rule-based baseline
 │   └── utils/
+│       ├── config.py             # YAML loading, merging & validation
+│       ├── evaluation.py         # Policy rollouts & KPI tables
 │       ├── metrics.py            # KPI & CG waste trackers (idle ratio, PRB waste, tail latency)
-|       ├── plot_multi_ue.py      # Multi-UE CG waste, collision, QoS & heatmap visualizer
-|       ├── plotting.py           # Single-UE CG waste & Pareto frontier visualizer
-│       └── visualizer.py         # Latency CDF, Pareto plots & slot-level Gantt trace plotter
+│       ├── plot_multi_ue.py      # Multi-UE CG waste, collision, QoS & heatmap visualizer
+│       ├── plotting.py           # Single-UE CG waste & Pareto frontier visualizer
+│       └── visualizer.py         # Latency CDF & slot-level Gantt trace plotter
 ├── scripts/
 │   ├── train_predictor.py        # Pre-train traffic predictor on offline traces
 │   ├── train_rl.py               # Train PPO agent in nr_pusch_env
 │   └── evaluate.py               # Run benchmarks & generate comparison plots
 ├── tests/
-|   ├── __init__.py
-|   ├── test_drx_timers.py        # Unit tests for 3GPP C-DRX & Cell-DTX state transitions
-|   ├── test_cg_waste.py          # Unit tests verifying CG waste & TBS padding calculations
-|   └── test_env_step.py          # Gymnasium API compliance & determinism tests
+│   ├── __init__.py
+│   ├── test_drx_timers.py        # Unit tests for 3GPP C-DRX & Cell-DTX state transitions
+│   ├── test_cg_waste.py          # Unit tests verifying CG waste & TBS padding calculations
+│   ├── test_env_step.py          # Gymnasium API compliance & determinism tests
+│   └── test_pipeline.py          # Predictor, PPO, script & figure end-to-end tests
 ├── train_multi_ue.py             # Multi-UE baseline benchmark & PPO training runner
 └── train_ppo.py                  # Single-UE YAML-driven benchmark & PPO training runner
-
 ```
 
 ---
@@ -311,7 +362,7 @@ ai-pusch-cg-drx-scheduler/
 ## 9. Step-by-Step Implementation Roadmap (Draft) - Could be changed during implementation?
 
 1. **Phase 1 — Core 3GPP MAC/PHY & DRX Simulator (Weeks 1–2):**
-   * Implement `phy_channel.py`, `drx_controller.py`, and `mac_scheduler.py` with exact slot-level ($\Delta t = 0.5	ext{ ms}$) state transitions.
+   * Implement `phy_channel.py`, `drx_controller.py`, and `mac_scheduler.py` with exact slot-level ($\Delta t = 0.5\text{ ms}$) state transitions.
    * Validate timer edge cases (`drx-onDurationTimer`, `drx-InactivityTimer`, CG skipping, and DG fallback) using `pytest`.
      
 2. **Phase 2 — Traffic Generators & Baselines (Week 3):**
@@ -325,3 +376,334 @@ ai-pusch-cg-drx-scheduler/
 4. **Phase 4 — Ablation Studies & Documentation (Week 6):**
    * Run ablation tests: *(a) AI without Traffic Predictor*, *(b) AI without Cell-DTX/DRX control*, and *(c) Full Joint AI Scheduler*.
    * Generate final plots and publish clean documentation in `README.md`.
+
+---
+
+## 10. Installation
+
+Requires Python 3.10 or newer (tested with Python 3.12 on macOS).
+
+```bash
+git clone https://github.com/rajibdash/AI-PUSCH-CG-DRX-Avoid-Reource-Waste.git
+cd AI-PUSCH-CG-DRX-Avoid-Reource-Waste
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+---
+
+## 11. Usage
+
+Run every command from the repository root. Results go to `results/`, which git ignores.
+
+### 11.1 Commands
+
+| Task | Command |
+| :--- | :--- |
+| Compare the baselines (no training) | `python train_ppo.py --traffic xr --skip-ppo` |
+| Train and benchmark PPO | `python train_ppo.py --traffic xr --timesteps 150000` |
+| Same, with the traffic predictor in the loop | `python train_ppo.py --traffic xr --train-predictor --predictor-arch gru` |
+| Multi-UE cell: baselines and PPO | `python train_multi_ue.py --timesteps 50000` |
+| Train and score only the predictor | `python scripts/train_predictor.py --traffic iiot --arch tcn` |
+| Benchmark baselines and draw all figures | `python scripts/evaluate.py --traffic xr` |
+| Same, including a trained agent | `python scripts/evaluate.py --traffic xr --model-dir results/xr` |
+| Redraw the figures of a benchmark | `python -m src.utils.plotting --results results/xr/benchmark_results.json` |
+| Draw the multi-UE figures | `python -m src.utils.plot_multi_ue` |
+| Follow training in TensorBoard | `tensorboard --logdir results` |
+
+`--traffic` accepts `xr`, `iiot` or `mmpp`. `scripts/train_rl.py` is an alias of `train_ppo.py`. If an agent was trained with `--train-predictor`, also pass `--predictor results/<traffic>/traffic_predictor.pt` to `scripts/evaluate.py`.
+
+### 11.2 Output Files
+
+| File | Content |
+| :--- | :--- |
+| `results/<traffic>/benchmark_results.json` | KPIs of every policy, averaged over the evaluation episodes |
+| `results/<traffic>/resolved_config.yaml` | Complete configuration of the run |
+| `results/<traffic>/ppo_agent.zip`, `vec_normalize.pkl` | Trained agent and its observation normalizer (both are needed) |
+| `results/<traffic>/best_model/` | Agent with the best intermediate evaluation |
+| `results/<traffic>/traffic_predictor.pt` | Predictor checkpoint |
+| `results/<traffic>/evaluation/figures/` | CG waste breakdown, latency/energy trade-off, KPI dashboard, latency CDF, slot trace |
+| `results/multi_ue/multi_ue_benchmark_results.json` | Cell-level KPIs with a per-UE breakdown |
+
+---
+
+## 12. Configuration
+
+All scripts merge the files in `configs/`, then any files passed with `--config`, then the command-line options. Later values win. A misspelled key stops the run with an error.
+
+| File | Sections |
+| :--- | :--- |
+| `env_default.yaml` | `simulation`, `channel`, `scheduler`, `power`, `reward_weights`, `multi_ue` |
+| `traffic_xr.yaml`, `traffic_iiot.yaml`, `traffic_mmpp.yaml` | `traffic.<profile>` generator parameters |
+| `train_ppo.yaml` | `predictor`, `ppo`, `ppo_multi_ue` |
+
+To change parameters, write a small file with only the differences:
+
+```yaml
+# my_experiment.yaml
+channel: {mean_sinr_db: 8.0}
+traffic:
+  iiot: {pdb_ms: 2.0}
+simulation: {cell_drx_control: false}
+```
+
+```bash
+python train_ppo.py --traffic iiot --config my_experiment.yaml
+```
+
+The three ablations of Phase 4 (section 9) map to these settings:
+
+| Ablation | How to run |
+| :--- | :--- |
+| (a) AI without Traffic Predictor | Omit `--train-predictor` |
+| (b) AI without Cell-DTX/DRX control | `simulation: {cell_dtx_control: false, cell_drx_control: false}` with `--train-predictor` |
+| (c) Full Joint AI Scheduler | `--train-predictor` |
+
+---
+
+## 13. Environment Interface
+
+One environment step is one slow-loop decision of 20 slots (10 ms). An episode is 2000 slots (1 s), or 100 decisions.
+
+### 13.1 Single-UE Environment (`NRPuschCgDrxEnv`)
+
+**Action:** `MultiDiscrete([6, 5, 5, 3, 5, 2, 2])`
+
+| Index | Parameter | Values |
+| :---: | :--- | :--- |
+| 0 | CG period (slots) | 0 (CG off, DG only), 2, 4, 8, 16, 32 |
+| 1 | CG PRBs | 4, 8, 16, 32, 64 |
+| 2 | CG MCS index | 4, 10, 16, 22, 27 |
+| 3 | CG repetitions | 1, 2, 4 |
+| 4 | UE DRX cycle (slots) | 0 (always active), 8, 16, 32, 64 |
+| 5 | Cell DTX (gNB transmitter) | 0 = always on, 1 = follows the UE DRX cycle |
+| 6 | Cell DRX (gNB receiver) | 0 = always on, 1 = follows the UE DRX cycle |
+
+**Observation:** 15 features scaled to [0, 1]
+
+| Index | Feature | Index | Feature |
+| :---: | :--- | :---: | :--- |
+| 0 | Buffer occupancy | 8 | UE active ratio, last window |
+| 1 | Head-of-line delay / delay budget | 9 | gNB transmitter active ratio, last window |
+| 2 | Recent arrival volume (50 ms) | 10 | Recent HARQ NACK rate |
+| 3 | Inter-arrival burstiness | 11 | Arrival probability, next slot |
+| 4 | Instantaneous SINR | 12 | Arrival probability, next window |
+| 5 | Average SINR | 13 | Expected arrival bytes, next window |
+| 6 | CG idle ratio, last window | 14 | gNB receiver active ratio, last window |
+| 7 | PRB waste ratio, last window | | |
+
+Features 11–13 are estimated from the arrival history. With `--train-predictor` they come from the GRU/TCN model, where feature 12 is the highest per-slot probability in the horizon.
+
+**Reward:** the weighted sum below, computed per window. The weights are in `reward_weights`.
+
+| Term | Weight | Definition |
+| :--- | ---: | :--- |
+| Throughput | +1.0 | Delivered bytes / 4000 |
+| Latency | −1.5 | Larger of mean and head-of-line delay / delay budget, capped at 2 |
+| Drops | −5.0 | Dropped / finished packets |
+| UE energy | −0.8 | Relative to continuous transmission at full power |
+| gNB energy | −0.4 | Relative to a fully loaded active cell |
+| CG idle | −0.6 | Empty CG occasions / slots |
+| PRB waste | −0.7 | Wasted CG PRBs / carrier PRBs |
+| Signaling | −0.15 | DCIs / slots |
+
+### 13.2 Multi-UE Environment (`MultiUENRPuschEnv`)
+
+The default fleet has six UEs on a 106-PRB carrier: two XR, two IIoT and two MMPP, with priorities 1.5, 2.0 and 0.8 and mean SINRs from 9 to 16 dB. If CG reservations exceed the carrier, higher-priority UEs are served first and the shortfall counts as a **PRB collision**.
+
+* **Action:** five indices per UE (CG period, CG PRBs, repetitions, MCS offset, DRX profile), then one Cell DTX and one Cell DRX period for the cell. The MCS is link-adapted to the average SINR, then shifted by the offset.
+* **Observation:** 14 features per UE plus 7 cell features: PRB load, collision ratio, gNB transmitter active ratio, mean buffer, maximum head-of-line delay, CG-reserved PRB share, and gNB receiver active ratio.
+* **Baselines (`train_multi_ue.py`):** priority-based DG only, static CG, static CG + DRX, and a traffic-aware heuristic.
+
+### 13.3 Cell DTX and Cell DRX
+
+The simulator schedules uplink data only (PUSCH); there is no PDSCH. The two Rel-18 cell patterns are controlled independently and act on different parts of the uplink procedure:
+
+| | Cell DTX (gNB transmitter, downlink) | Cell DRX (gNB receiver, uplink) |
+| :--- | :--- | :--- |
+| Held back outside the active window | Dynamic Grants for new data | Scheduling Requests |
+| Still allowed | Grants answering an SR, HARQ retransmission grants, CG (de)activation | CG occasions (see below), ongoing repetitions, PUSCH scheduled by a grant |
+| KPI | `gnb_cell_dtx_sleep_ratio` | `gnb_cell_drx_sleep_ratio` |
+| Ablation switch | `simulation.cell_dtx_control` | `simulation.cell_drx_control` |
+
+By default the gNB wakes its receiver for every CG occasion. With `scheduler.cell_drx_align_to_cg: false`, UEs instead skip CG occasions outside the Cell DRX window. The rules follow the RAN2 working drafts of the Rel-18 MAC changes, not a clause-by-clause check of the final TS 38.321.
+
+### 13.4 Minimal Example
+
+```python
+from src.env.nr_pusch_env import EnvConfig, NRPuschCgDrxEnv
+
+env = NRPuschCgDrxEnv(EnvConfig(traffic_profile="xr"))
+obs, _ = env.reset(seed=0)
+done = False
+while not done:
+    obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+    done = terminated or truncated
+print(info["episode_summary"]["cg_idle_ratio"])
+```
+
+---
+
+## 14. Implementation Status
+
+### 14.1 Roadmap Status
+
+| Item | Status |
+| :--- | :--- |
+| MAC/PHY/DRX simulator, traffic models, metrics (Phases 1–2) | Done |
+| Four README baselines, plus four reference policies in `src/agents/baseline.py` | Done |
+| GRU/TCN predictor and single-UE PPO agent (Phase 3) | Done |
+| Multi-UE PPO agent | Runs, but does not beat the baselines yet (section 15) |
+| Ablation runs (Phase 4) | Configurable (section 12), results not published |
+| Pareto frontier over reward weights (section 7, plot 4) | Not automated: the figure compares policies at one weighting |
+| SAC / DQN comparison agents (section 6.1) | Not implemented |
+
+### 14.2 Differences Between the Design and the Code
+
+Sections 1–7 describe the target design. The code currently differs in these points:
+
+| Topic | Design | Code |
+| :--- | :--- | :--- |
+| CG periods | 1, 2, 5, 10 ms | 1, 2, 4, 8, 16 ms |
+| DRX action | On-duration and inactivity timer chosen separately | One DRX cycle; on-duration is 25% of it (at most 8 slots), inactivity timer fixed at 4 slots |
+| Light sleep | Short DRX cycle | One DRX cycle; sleep is light near the next on-duration or while the HARQ RTT timer runs |
+| Reward | Section 4.3 formula | Section 13.1 table: adds throughput and drops, no P99 term |
+| XR frame size | I-frames 4 KB, P-frames 800 B | Truncated normal: mean 1200 B, range 200–4000 B |
+| IIoT | 2 ms budget, strictly periodic | 5 ms budget, plus rare 640 B alarms with a 3 ms budget |
+| MMPP packet size | 200 B – 2 KB | Exponential, mean 512 B, clipped to 64–3000 B |
+| Mixed cell | 8–16 UEs with eMBB background | Six UEs by default, no eMBB; set `multi_ue.ue_profiles` to change |
+| Channel | TDL/CDL, multi-cell interference | Single cell, flat Rician/Rayleigh fading correlated over time |
+
+### 14.3 Modeling Assumptions
+
+* Latency percentiles cover delivered packets only. Packets that exceed their delay budget are dropped, so read latency together with the drop rate.
+* The gNB always recognizes a skipped CG occasion. PUSCH DTX detection errors (missed detection, false alarm) and missed DCIs are not modeled.
+* Each UE has one HARQ process, and a CG transport block is built from the queue at the start of its occasion.
+* `power.gnb_tx_power_share` (0.8) splits the 135 W between the active and micro-sleep states into 108 W for the transmitter and 27 W for the receiver. This split is an assumption, not a 3GPP value.
+* The UE monitors PDCCH according to its own C-DRX cycle; it saves no extra power while Cell DTX is non-active.
+* The gNB draws 180 W while active, whatever the load. With a single low-rate UE, gNB energy per MB is therefore very high and dominates total energy.
+* The `Queue-Threshold` baseline activates CG above 320 buffered bytes, so 128-byte IIoT packets alone never trigger it.
+
+---
+
+## 15. Benchmark Results
+
+Measured with the default configuration and seed 42: 5 evaluation episodes of 1 s per policy, with the same traffic and fading for every policy. PPO ran for 150,000 timesteps per single-UE scenario and 50,000 for the multi-UE cell, without the traffic predictor. Reproduce with `python train_ppo.py --traffic <xr|iiot|mmpp>` and `python train_multi_ue.py`.
+
+**Summary**
+
+* **Single UE:** PPO has the best reward in all three scenarios and drops no packets (to the table's precision). It is not the best on every KPI: for XR, for example, Static-Aggressive-CG has about half the P99 latency, and several baselines use less gNB energy.
+* **CG waste:** PPO reaches this in different ways. For XR it raises PRB utilization to 37%. For MMPP it turns CG off and relies on Dynamic Grants, so it has no CG waste at all. For IIoT 78% of its CG occasions are still empty.
+* **Multi-UE:** PPO is worse than every baseline after 50,000 timesteps, and its reward barely improved during training. The joint action space (32 dimensions) needs more training or tuning, so do not use this agent as a reference.
+* **Traffic predictor:** nearly perfect for periodic IIoT traffic, but barely better than a constant forecast for XR and MMPP.
+
+These are results of one training seed and few episodes. Repeat them with several seeds before drawing firm conclusions.
+
+"Cell DTX %" and "Cell DRX %" are the shares of slots in which the gNB transmitter and receiver sleep. "Viol. %" counts dropped and late packets. For the predictor, skill is 1 − Brier / constant-rate Brier: 0 is no better than the average arrival rate, 1 is perfect.
+
+### 15.1 Scenario A: XR
+
+| Policy | Reward | Mbps | P99 ms | Drop % | CG idle % | PRB util % | UE sleep % | Cell DTX % | Cell DRX % | UE mJ/MB | gNB J/MB |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DG-Only+C-DRX | -68.6 | 0.567 | 8.15 | 0.3 | 0.0 | 0.0 | 43.5 | 0.0 | 0.0 | 1553 | 2548 |
+| Static-Aggressive-CG | -90.2 | 0.570 | 4.15 | 0.0 | 92.1 | 5.3 | 62.6 | 0.0 | 0.0 | 1848 | 2646 |
+| Static-Conservative-CG | -216.4 | 0.447 | 10.40 | 47.7 | 42.6 | 52.6 | 68.3 | 86.9 | 82.3 | 1483 | 1153 |
+| Queue-Threshold | -84.8 | 0.560 | 9.39 | 2.0 | 67.2 | 30.4 | 47.7 | 73.5 | 63.6 | 1869 | 1205 |
+| DG-Only | -108.6 | 0.535 | 10.05 | 8.4 | 0.0 | 0.0 | 32.4 | 72.0 | 72.0 | 1770 | 1245 |
+| Static-CG-NoDRX | -71.6 | 0.570 | 5.39 | 0.0 | 83.4 | 11.5 | 0.0 | 0.0 | 0.0 | 2074 | 2562 |
+| Static-CG+DRX | -65.9 | 0.561 | 9.76 | 2.3 | 66.6 | 23.0 | 61.8 | 74.9 | 68.6 | 1533 | 1166 |
+| Heuristic-Adaptive | -69.2 | 0.567 | 9.36 | 0.7 | 77.7 | 12.5 | 58.9 | 73.4 | 60.5 | 1922 | 1221 |
+| PPO | -57.2 | 0.568 | 8.50 | 0.0 | 34.6 | 37.4 | 44.8 | 64.3 | 0.1 | 1680 | 1563 |
+
+### 15.2 Scenario B: IIoT
+
+| Policy | Reward | Mbps | P99 ms | Drop % | CG idle % | PRB util % | UE sleep % | Cell DTX % | Cell DRX % | UE mJ/MB | gNB J/MB |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DG-Only+C-DRX | -161.3 | 0.216 | 3.80 | 4.4 | 0.0 | 0.0 | 6.6 | 0.0 | 0.0 | 4902 | 6687 |
+| Static-Aggressive-CG | -114.8 | 0.226 | 3.37 | 0.0 | 77.2 | 2.0 | 59.0 | 0.0 | 0.0 | 4598 | 6653 |
+| Static-Conservative-CG | -350.5 | 0.116 | 5.20 | 46.9 | 0.6 | 18.7 | 57.7 | 87.2 | 82.6 | 7935 | 4456 |
+| Queue-Threshold | -296.8 | 0.140 | 5.20 | 36.8 | 42.7 | 17.0 | 12.3 | 69.8 | 69.0 | 6968 | 4995 |
+| DG-Only | -293.8 | 0.140 | 5.30 | 35.2 | 0.0 | 0.0 | 11.3 | 68.7 | 68.7 | 6939 | 5040 |
+| Static-CG-NoDRX | -131.4 | 0.219 | 5.00 | 3.5 | 52.4 | 4.3 | 0.0 | 0.0 | 0.0 | 7204 | 6677 |
+| Static-CG+DRX | -172.0 | 0.197 | 5.20 | 12.9 | 17.7 | 7.5 | 55.9 | 74.6 | 68.4 | 5461 | 3342 |
+| Heuristic-Adaptive | -198.5 | 0.190 | 5.24 | 15.5 | 39.7 | 10.3 | 49.3 | 72.7 | 59.5 | 5058 | 3683 |
+| PPO | -77.3 | 0.226 | 2.48 | 0.0 | 78.2 | 5.5 | 64.2 | 68.6 | 18.3 | 3249 | 3633 |
+
+### 15.3 Scenario C: Bursty MMPP
+
+| Policy | Reward | Mbps | P99 ms | Drop % | CG idle % | PRB util % | UE sleep % | Cell DTX % | Cell DRX % | UE mJ/MB | gNB J/MB |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DG-Only+C-DRX | -33.6 | 0.873 | 6.85 | 0.0 | 0.0 | 0.0 | 45.4 | 0.0 | 0.0 | 1029 | 1659 |
+| Static-Aggressive-CG | -74.9 | 0.873 | 4.08 | 0.0 | 84.3 | 7.6 | 61.7 | 0.0 | 0.0 | 1436 | 1729 |
+| Static-Conservative-CG | -77.2 | 0.749 | 20.19 | 14.0 | 41.3 | 47.2 | 67.3 | 86.6 | 81.9 | 963 | 694 |
+| Queue-Threshold | -33.8 | 0.873 | 14.48 | 0.2 | 59.9 | 36.0 | 49.9 | 73.6 | 66.1 | 1265 | 768 |
+| DG-Only | -37.9 | 0.873 | 14.89 | 0.1 | 0.0 | 0.0 | 39.3 | 72.7 | 72.7 | 1093 | 757 |
+| Static-CG-NoDRX | -50.9 | 0.873 | 7.09 | 0.0 | 75.8 | 13.5 | 0.0 | 0.0 | 0.0 | 1524 | 1675 |
+| Static-CG+DRX | -28.2 | 0.873 | 13.15 | 0.0 | 62.8 | 23.3 | 63.1 | 74.8 | 68.6 | 1059 | 753 |
+| Heuristic-Adaptive | -36.2 | 0.870 | 11.07 | 0.1 | 68.4 | 17.4 | 59.1 | 73.5 | 63.2 | 1291 | 785 |
+| PPO | -21.2 | 0.873 | 8.98 | 0.0 | 0.0 | 0.0 | 49.4 | 72.0 | 0.0 | 1000 | 944 |
+
+### 15.4 Scenario D: Six-UE Mixed Cell
+
+| Policy | Reward | CG idle % | PRB util % | Collis. % | P99 ms | Viol. % | UE sleep % | Cell DTX % | Cell DRX % | UE mJ/MB | gNB J/MB |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PriorityDGOnly | -52.9 | 0.0 | 0.0 | 0.0 | 8.03 | 2.2 | 0.0 | 0.0 | 0.0 | 1993 | 420 |
+| StaticMultiUECG | -75.6 | 67.6 | 16.6 | 0.0 | 7.64 | 0.7 | 0.0 | 0.0 | 0.0 | 2199 | 429 |
+| StaticMultiUECG+DRX | -67.7 | 61.9 | 19.8 | 0.0 | 17.30 | 4.5 | 28.1 | 71.5 | 61.5 | 2058 | 221 |
+| TrafficAwareMultiUE | -74.7 | 61.1 | 26.6 | 0.0 | 8.25 | 1.8 | 34.9 | 0.5 | 0.5 | 1688 | 424 |
+| PPO-MultiUE-CG-DRX | -118.7 | 61.6 | 7.0 | 2.2 | 18.24 | 12.1 | 22.3 | 45.7 | 11.2 | 2297 | 337 |
+
+### 15.5 Traffic Predictor (GRU)
+
+| Traffic | Brier score | Constant-rate forecast | Skill |
+| :--- | ---: | ---: | ---: |
+| XR | 0.0276 | 0.0291 | 0.049 |
+| IIOT | 0.0010 | 0.0908 | 0.989 |
+| MMPP | 0.0744 | 0.0787 | 0.054 |
+
+---
+
+## 16. Testing
+
+```bash
+python -m pytest
+```
+
+| File | Covers |
+| :--- | :--- |
+| `test_drx_timers.py` | C-DRX timers, sleep states, cell pattern |
+| `test_cg_waste.py` | TBS, idle/padding/repetition waste, collisions, DG fallback, Cell DTX and Cell DRX |
+| `test_env_step.py` | Gymnasium API, seeding, traffic models, baselines, configuration |
+| `test_pipeline.py` | Predictor, PPO training, command-line scripts, figures |
+
+---
+
+## 17. Glossary
+
+| Term | Meaning | Term | Meaning |
+| :--- | :--- | :--- | :--- |
+| BLER | Block Error Rate | MCS | Modulation and Coding Scheme |
+| BSR | Buffer Status Report | MMPP | Markov-Modulated Poisson Process |
+| CG / DG | Configured / Dynamic Grant | PDB | Packet Delay Budget |
+| C-DRX | Connected-mode Discontinuous Reception | PRB | Physical Resource Block |
+| DCI | Downlink Control Information | PUSCH | Physical Uplink Shared Channel |
+| DTX | Discontinuous Transmission | SR | Scheduling Request |
+| HARQ | Hybrid Automatic Repeat Request | TBS | Transport Block Size |
+
+---
+
+## 18. References
+
+* **3GPP TS 38.214:** physical layer procedures for data (MCS table, TBS)
+* **3GPP TS 38.321:** MAC protocol (Configured Grant, DRX, SR, BSR)
+* **3GPP TR 38.838:** XR evaluations for NR (basis of the XR traffic model)
+* **3GPP TS 22.104:** cyber-physical control applications (basis of the IIoT traffic model)
+
+---
+
+## 19. Author & License
+
+**Author:** Rajib Dash
+
+Released under the [MIT License](LICENSE).

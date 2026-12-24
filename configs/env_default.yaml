@@ -1,0 +1,99 @@
+# Author: Rajib Dash
+# Simulation environment defaults (README sections 3-5).
+# Keys map one-to-one to the dataclass fields named in each comment; an unknown
+# key is rejected by src/utils/config.py instead of being silently ignored.
+
+simulation:                          # EnvConfig (plus seed / eval_episodes / output_dir)
+  episode_slots: 2000                # 2000 slots x 0.5 ms = 1 s
+  decision_interval_slots: 20        # Slow control loop W (10 ms)
+  cell_dtx_control: true             # false = ablation: gNB transmitter always on
+  cell_drx_control: true             # false = ablation: gNB receiver always on
+  default_cell_cycle_slots: 16       # Cell DTX/DRX cycle when UE DRX is disabled
+  seed: 42
+  eval_episodes: 5
+  output_dir: results
+
+traffic:
+  profile: xr                        # xr | iiot | mmpp; parameters in traffic_<profile>.yaml
+
+channel:                             # ChannelConfig
+  mean_sinr_db: 14.0
+  rician_k_db: 6.0                   # null = Rayleigh fading
+  ar1_rho: 0.97                      # Slot-to-slot fading correlation
+  power_limited_prbs: 32             # Wider allocations lose per-PRB SINR
+
+scheduler:                           # SchedulerConfig
+  slot_duration_ms: 0.5              # Numerology mu = 1 (30 kHz SCS)
+  total_prbs: 106                    # 40 MHz carrier
+  dmrs_overhead_ratio: 0.107
+  autonomous_tx: true                # Skip PUSCH on empty CG occasions
+  # Action codebooks (periods and cycles in slots, 0 = disabled)
+  cg_period_choices: [0, 2, 4, 8, 16, 32]
+  cg_prb_choices: [4, 8, 16, 32, 64]
+  cg_mcs_choices: [4, 10, 16, 22, 27]
+  cg_rep_choices: [1, 2, 4]
+  drx_cycle_choices: [0, 8, 16, 32, 64]
+  mcs_offset_choices: [-4, -2, 0, 2, 4]                       # multi-UE only
+  drx_profile_choices: [[0, 0], [4, 8], [8, 16], [16, 32]]    # multi-UE only: [on, cycle]
+  cell_drx_align_to_cg: true         # false = no CG transmission outside the Cell DRX window
+  # DRX timers
+  drx_on_duration_ratio: 0.25
+  drx_on_duration_max_slots: 8
+  drx_inactivity_slots: 4
+  harq_rtt_slots: 8
+  harq_retx_timer_slots: 4
+  # HARQ and Dynamic Grant procedure
+  max_harq_retx: 3
+  combining_gain_db: 3.0
+  sr_period_slots: 4
+  dg_grant_delay_slots: 4            # T_proc
+  dg_max_prbs: 48
+  dg_target_bler: 0.1
+  pdb_discard_factor: 1.0            # Drop packets older than factor x PDB
+
+power:                               # PowerModelConfig (README section 4.2)
+  ue_tx_base_mw: 250.0
+  ue_pa_factor: 2.5
+  ue_tx_power_dbm: 23.0
+  ue_rx_pdcch_mw: 120.0
+  ue_light_sleep_mw: 15.0
+  ue_deep_sleep_mw: 1.5
+  ue_wake_transition_mj: 0.35
+  gnb_active_w: 180.0
+  gnb_per_prb_w: 0.25
+  gnb_micro_sleep_w: 45.0
+  gnb_tx_power_share: 0.8            # Transmitter share of (active - micro-sleep); assumption
+
+reward_weights:                      # RewardWeights (single UE)
+  w_throughput: 1.0
+  w_latency: 1.5
+  w_drop: 5.0
+  w_ue_energy: 0.8
+  w_gnb_energy: 0.4
+  w_cg_idle: 0.6
+  w_prb_waste: 0.7
+  w_signaling: 0.15
+
+multi_ue:                            # MultiUEEnvConfig; other settings are shared with the above
+  cg_prb_choices: [0, 4, 8, 16, 24, 36, 48]   # Replaces scheduler.cg_prb_choices
+  cell_dtx_period_choices: [0, 8, 16, 32]
+  cell_dtx_on_ratio: 0.25
+  cell_drx_period_choices: [0, 8, 16, 32]
+  cell_drx_on_ratio: 0.25
+  reward_weights:                    # MultiUERewardWeights
+    w_throughput: 1.0
+    w_delay: 0.8
+    w_violation: 3.0
+    w_ue_energy: 0.35
+    w_gnb_energy: 0.25
+    w_cg_idle: 1.2
+    w_prb_waste: 0.9
+    w_prb_collision: 1.5
+    w_signaling: 0.1
+  ue_profiles:                       # UEProfileConfig; optional traffic_params per UE
+    - {ue_id: 0, traffic_type: xr, priority_weight: 1.5, mean_sinr_db: 16.0}
+    - {ue_id: 1, traffic_type: xr, priority_weight: 1.5, mean_sinr_db: 12.0}
+    - {ue_id: 2, traffic_type: iiot, priority_weight: 2.0, mean_sinr_db: 14.0}
+    - {ue_id: 3, traffic_type: iiot, priority_weight: 2.0, mean_sinr_db: 10.0}
+    - {ue_id: 4, traffic_type: mmpp, priority_weight: 0.8, mean_sinr_db: 15.0}
+    - {ue_id: 5, traffic_type: mmpp, priority_weight: 0.8, mean_sinr_db: 9.0}

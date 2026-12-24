@@ -1,0 +1,10 @@
+# Author: Rajib Dash
+# Scenario B: IIoT deterministic control (IIoTTrafficGenerator arguments).
+traffic:
+  iiot:
+    period_ms: 5.0
+    payload_bytes: 128
+    pdb_ms: 5.0
+    alarm_prob_per_slot: 0.002   # 0.0 = strictly periodic traffic
+    alarm_payload_bytes: 640
+    alarm_pdb_ms: 3.0

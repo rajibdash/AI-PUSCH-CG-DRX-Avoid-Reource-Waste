@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 
-"""README baseline 4: queue-threshold rule-based scheduler."""
+"""
+README baseline 4: queue-threshold rule-based scheduler.
+
+Author: Rajib Dash
+"""
 
 from __future__ import annotations
 
@@ -31,6 +35,12 @@ class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
         cg_mcs: int = 10,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
+        """
+        Set the rule thresholds and the CG configuration used while active.
+
+        `queue_threshold` is in normalized buffer units: 0.02 x 16000 bytes = 320 bytes,
+        so single 128-byte IIoT packets never activate CG.
+        """
         super().__init__(name="Queue-Threshold", scheduler=scheduler)
         self.queue_threshold = queue_threshold
         self.ema_alpha = ema_alpha
@@ -42,17 +52,20 @@ class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
         self._hold = 0
 
     def reset(self) -> None:
+        """Forget the arrival average and the CG hold counter."""
         self._arrival_ema = 0.0
         self._hold = 0
 
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
+        """Update the arrival EMA, then choose the CG activation and DRX cycle."""
         obs = np.asarray(observation, dtype=np.float32)
         queue = float(obs[0])
         arrival = float(obs[2])
         self._arrival_ema += self.ema_alpha * (arrival - self._arrival_ema)
 
+        # Keep CG active for a few decisions after the queue drains.
         if queue > self.queue_threshold:
             self._hold = self.hold_steps
         elif self._hold > 0:
@@ -68,4 +81,7 @@ class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
             drx_cycle = 32
         else:
             drx_cycle = 64
-        return self._action(cg_period, self.cg_prbs, self.cg_mcs, 1, drx_cycle, True), None
+        action = self._action(
+            cg_period, self.cg_prbs, self.cg_mcs, 1, drx_cycle, True, True
+        )
+        return action, None

@@ -9,11 +9,14 @@ Near-RT RIC xApp inference (< 1 ms per forward pass) to forecast:
   1. Multi-horizon packet arrival probability p_arr(t + 1 ... t + H)
   2. Expected arrival byte volume B_hat(t + 1 ... t + H)
   3. Estimated inter-arrival jitter / burstiness index
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
 
 from collections import deque
+from copy import copy
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -59,6 +62,7 @@ class SlotFeatureBuffer:
     """
 
     def __init__(self, history_len: int = 32, period_ref: int = 40):
+        """`period_ref` is the reference period in slots of the time features."""
         self.history_len = history_len
         self.period_ref = max(1, period_ref)
         self._buffer: deque[np.ndarray] = deque(maxlen=history_len)
@@ -66,6 +70,7 @@ class SlotFeatureBuffer:
         self.reset()
 
     def reset(self) -> None:
+        """Refill the window with zeros, i.e. an idle past."""
         self._buffer.clear()
         self._slots_since_arrival = 0
         zero_feat = np.zeros(5, dtype=np.float32)
@@ -116,6 +121,7 @@ class GRUTrafficPredictor(nn.Module):
     """
 
     def __init__(self, cfg: PredictorConfig):
+        """Build the GRU encoder and the arrival and size heads."""
         super().__init__()
         self.cfg = cfg
         self.gru = nn.GRU(
@@ -162,6 +168,7 @@ class CausalConv1d(nn.Module):
         kernel_size: int,
         dilation: int = 1,
     ):
+        """Compute the left padding that keeps the output length unchanged."""
         super().__init__()
         self.pad = (kernel_size - 1) * dilation
         self.conv = nn.Conv1d(
@@ -173,6 +180,7 @@ class CausalConv1d(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Convolve (B, C, W) using only current and past slots."""
         x_padded = F.pad(x, (self.pad, 0))
         return self.conv(x_padded)
 
@@ -188,6 +196,7 @@ class TCNResidualBlock(nn.Module):
         dilation: int,
         dropout: float = 0.1,
     ):
+        """Stack two causal convolutions with a matching skip connection."""
         super().__init__()
         self.conv1 = CausalConv1d(in_channels, out_channels, kernel_size, dilation)
         self.norm1 = nn.BatchNorm1d(out_channels)
@@ -204,6 +213,7 @@ class TCNResidualBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return the activated sum of the skip and convolution paths."""
         residual = self.downsample(x)
         out = self.drop1(F.gelu(self.norm1(self.conv1(x))))
         out = self.drop2(F.gelu(self.norm2(self.conv2(out))))
@@ -217,6 +227,7 @@ class TCNTrafficPredictor(nn.Module):
     """
 
     def __init__(self, cfg: PredictorConfig):
+        """Stack residual blocks whose dilation doubles per layer."""
         super().__init__()
         self.cfg = cfg
         layers: List[nn.Module] = []
@@ -278,6 +289,7 @@ class TrafficForecasterService:
     """
 
     def __init__(self, cfg: Optional[PredictorConfig] = None, device: str = "cpu"):
+        """Build the model, its optimizer and an empty online history."""
         self.cfg = cfg or PredictorConfig()
         self.device = torch.device(device)
         self.model = build_predictor(self.cfg).to(self.device)
@@ -286,6 +298,27 @@ class TrafficForecasterService:
             lr=self.cfg.learning_rate,
             weight_decay=self.cfg.weight_decay,
         )
+        self.reset_buffer()
+
+    # ------------------------------------------------------------------
+    # Online history (one service instance per environment)
+    # ------------------------------------------------------------------
+
+    def reset_buffer(self) -> None:
+        """Clear the online slot history at the start of an episode."""
+        self._history = SlotFeatureBuffer(history_len=self.cfg.history_len)
+        self._slot_idx = 0
+
+    def observe_slot(self, arrived_bytes: float, buffer_bytes: float) -> None:
+        """Append one simulated slot to the online history."""
+        self._history.update(self._slot_idx, int(arrived_bytes), int(buffer_bytes))
+        self._slot_idx += 1
+
+    def spawn(self) -> "TrafficForecasterService":
+        """Return a service sharing this model but owning an independent slot history."""
+        clone = copy(self)
+        clone.reset_buffer()
+        return clone
 
     def build_dataset_from_trace(
         self,
@@ -316,6 +349,7 @@ class TrafficForecasterService:
         X_list, Y_prob_list, Y_size_list = [], [], []
 
         for t in range(W, num_slots - H):
+            # Inputs end at slot t-1 and targets start at slot t: no future leakage.
             X_list.append(features_all[t - W : t])
             future_bytes = arrived_bytes_trace[t : t + H].astype(np.float32)
             Y_prob_list.append((future_bytes > 0).astype(np.float32))
@@ -331,11 +365,14 @@ class TrafficForecasterService:
         dataset: TensorDataset,
         epochs: int = 15,
         batch_size: int = 128,
-        pos_weight: float = 4.0,
+        pos_weight: float = 1.0,
     ) -> Dict[str, List[float]]:
         """
-        Train the predictor using weighted BCE loss for sparse packet arrivals
-        and Smooth L1 loss for arrival byte volume.
+        Train the predictor using BCE loss for packet arrivals and Smooth L1 loss
+        for arrival byte volume.
+
+        A `pos_weight` above 1 emphasizes the sparse arrival slots but inflates the
+        predicted probabilities, and with them the expected byte volume.
         """
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
         bce_loss_fn = nn.BCEWithLogitsLoss(
@@ -382,9 +419,10 @@ class TrafficForecasterService:
         return history
 
     @torch.no_grad()
-    def predict_next(self, window: np.ndarray) -> Dict[str, np.ndarray | float]:
+    def predict_next(self, window: Optional[np.ndarray] = None) -> Dict[str, np.ndarray | float]:
         """
-        Run single-sample inference from a (W, 5) feature window.
+        Run single-sample inference from a (W, 5) feature window, by default the
+        online history collected through `observe_slot`.
 
         Returns:
             - arrival_probs: (H,) probability of packet arrival per future slot
@@ -393,6 +431,8 @@ class TrafficForecasterService:
             - horizon_peak_prob: float, max_{k=1..H} p_arr(t + k)
             - expected_horizon_bytes: float, sum_{k=1..H} E[bytes(t + k)]
         """
+        if window is None:
+            window = self._history.get_window()
         self.model.eval()
         x = torch.tensor(window[None, :, :], dtype=torch.float32, device=self.device)
         logits, norm_log_bytes = self.model(x)
@@ -410,10 +450,12 @@ class TrafficForecasterService:
         }
 
     def save(self, path: str) -> None:
+        """Save the configuration and weights."""
         torch.save({"cfg": self.cfg, "state_dict": self.model.state_dict()}, path)
 
     @classmethod
     def load(cls, path: str, device: str = "cpu") -> "TrafficForecasterService":
+        """Load a checkpoint written by `save`. It is unpickled, so only load trusted files."""
         ckpt = torch.load(path, map_location=device, weights_only=False)
         service = cls(cfg=ckpt["cfg"], device=device)
         service.model.load_state_dict(ckpt["state_dict"])

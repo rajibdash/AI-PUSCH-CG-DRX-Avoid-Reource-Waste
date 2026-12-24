@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 
-"""README baselines 2 and 3: static Configured Grants with short or long DRX."""
+"""
+README baselines 2 and 3: static Configured Grants with short or long DRX.
+
+Author: Rajib Dash
+"""
 
 from __future__ import annotations
 
@@ -26,6 +30,7 @@ def make_static_aggressive_cg(
         cg_reps=1,
         drx_cycle_slots=8,
         cell_dtx_enabled=False,
+        cell_drx_enabled=False,
         scheduler=scheduler,
     )
     policy.name = "Static-Aggressive-CG"
@@ -48,6 +53,7 @@ def make_static_conservative_cg(
         cg_reps=1,
         drx_cycle_slots=64,
         cell_dtx_enabled=True,
+        cell_drx_enabled=True,
         scheduler=scheduler,
     )
     policy.name = "Static-Conservative-CG"

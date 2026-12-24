@@ -6,6 +6,8 @@
 Implements realistic 3GPP TR 38.838 (XR), 3GPP TS 22.104 (IIoT), and Bursty
 Markov-Modulated Poisson Process (MMPP) traffic generators with per-packet
 delay budgets and jitter modeling.
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
@@ -28,12 +30,15 @@ class Packet:
 
     @property
     def is_delivered(self) -> bool:
+        """True once every byte has been acknowledged."""
         return self.remaining_bytes <= 0
 
     def age_slots(self, current_slot: int) -> int:
+        """Slots elapsed since arrival."""
         return current_slot - self.arrival_slot
 
     def is_expired(self, current_slot: int) -> bool:
+        """True once the packet is older than its delay budget."""
         return self.age_slots(current_slot) > self.pdb_slots
 
 
@@ -44,11 +49,13 @@ class BaseTrafficGenerator:
     pdb_ms: float = 10.0
 
     def __init__(self, slot_duration_ms: float = 0.5, seed: Optional[int] = None) -> None:
+        """Seed the generator and start packet numbering at 0."""
         self.slot_duration_ms = slot_duration_ms
         self.rng = np.random.default_rng(seed)
         self._next_packet_id = 0
 
     def reset(self, seed: Optional[int] = None) -> None:
+        """Restart the arrival process, reseeding only if `seed` is given."""
         if seed is not None:
             self.rng = np.random.default_rng(seed)
         self._next_packet_id = 0
@@ -60,6 +67,7 @@ class BaseTrafficGenerator:
         pdb_ms: float,
         traffic_class: str,
     ) -> Packet:
+        """Create a packet, converting its delay budget to slots (rounded up)."""
         pdb_slots = max(1, int(np.ceil(pdb_ms / self.slot_duration_ms)))
         pkt = Packet(
             packet_id=self._next_packet_id,
@@ -100,6 +108,7 @@ class XRTrafficGenerator(BaseTrafficGenerator):
         slot_duration_ms: float = 0.5,
         seed: Optional[int] = None,
     ) -> None:
+        """Configure frame rate, frame size distribution, jitter and delay budget."""
         super().__init__(slot_duration_ms=slot_duration_ms, seed=seed)
         self.fps = fps
         self.frame_period_ms = 1000.0 / fps
@@ -117,12 +126,14 @@ class XRTrafficGenerator(BaseTrafficGenerator):
         self.reset(seed)
 
     def reset(self, seed: Optional[int] = None) -> None:
+        """Restart with a random frame phase so episodes are not aligned to slot 0."""
         super().reset(seed)
         self._next_frame_idx = 0
         self._phase_offset_ms = float(self.rng.uniform(0.0, self.frame_period_ms))
         self._schedule_next_frame()
 
     def _schedule_next_frame(self) -> None:
+        """Compute the arrival slot of the next frame from its nominal time plus jitter."""
         nominal_ms = self._phase_offset_ms + self._next_frame_idx * self.frame_period_ms
         jitter_ms = float(
             np.clip(
@@ -135,6 +146,7 @@ class XRTrafficGenerator(BaseTrafficGenerator):
         self._scheduled_arrival_slot = int(np.floor(arrival_ms / self.slot_duration_ms))
 
     def step(self, slot: int) -> List[Packet]:
+        """Emit every frame whose jittered arrival time has been reached."""
         arrivals: List[Packet] = []
         while slot >= self._scheduled_arrival_slot:
             size = int(
@@ -178,6 +190,7 @@ class IIoTTrafficGenerator(BaseTrafficGenerator):
         slot_duration_ms: float = 0.5,
         seed: Optional[int] = None,
     ) -> None:
+        """Configure the periodic telemetry and the sporadic alarms."""
         super().__init__(slot_duration_ms=slot_duration_ms, seed=seed)
         self.period_slots = max(1, int(round(period_ms / slot_duration_ms)))
         self.payload_bytes = payload_bytes
@@ -189,10 +202,12 @@ class IIoTTrafficGenerator(BaseTrafficGenerator):
         self.reset(seed)
 
     def reset(self, seed: Optional[int] = None) -> None:
+        """Restart with a random offset within the period."""
         super().reset(seed)
         self._offset_slot = int(self.rng.integers(0, self.period_slots))
 
     def step(self, slot: int) -> List[Packet]:
+        """Emit the periodic packet when due, plus a random alarm."""
         arrivals: List[Packet] = []
         if (slot - self._offset_slot) % self.period_slots == 0:
             arrivals.append(
@@ -237,6 +252,7 @@ class MMPPBurstyTrafficGenerator(BaseTrafficGenerator):
         slot_duration_ms: float = 0.5,
         seed: Optional[int] = None,
     ) -> None:
+        """Configure arrival rates and transition probabilities, both per slot."""
         super().__init__(slot_duration_ms=slot_duration_ms, seed=seed)
         self.lambda_low = lambda_low_per_slot
         self.lambda_high = lambda_high_per_slot
@@ -247,10 +263,12 @@ class MMPPBurstyTrafficGenerator(BaseTrafficGenerator):
         self.state = 0  # 0 = Low, 1 = Burst
 
     def reset(self, seed: Optional[int] = None) -> None:
+        """Restart in the low-activity state."""
         super().reset(seed)
         self.state = 0
 
     def step(self, slot: int) -> List[Packet]:
+        """Advance the Markov state, then draw Poisson arrivals at its rate."""
         if self.state == 0:
             if self.rng.random() < self.p_01:
                 self.state = 1

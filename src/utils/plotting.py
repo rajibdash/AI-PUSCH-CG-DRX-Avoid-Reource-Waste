@@ -3,10 +3,11 @@
 """
 Publication-Quality Visualization & Plotting Utilities for 5G NR PUSCH CG + DTX/DRX Simulation.
 
-Reads `benchmark_results.json` produced by `train_ppo.py` (or directly accepts
-`EpisodeMetricsTracker.summary()` dictionaries) and generates a suite of figures
+Reads `benchmark_results.json` produced by `train_ppo.py` or `scripts/evaluate.py` and generates a suite of figures
 highlighting Configured Grant (CG) resource waste, latency-energy trade-offs,
 and multi-metric policy comparisons.
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from typing import Dict, List, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
+
+from src.utils.metrics import cg_prb_shares
 
 
 # Clean academic/engineering visual style
@@ -39,32 +42,39 @@ plt.rcParams.update(
 )
 
 
-POLICY_ORDER = [
-    "DG_Only",
-    "Static_CG_NoDRX",
-    "Static_CG_WithDRX",
-    "Heuristic_Adaptive",
-    "PPO_AI_Scheduler",
-]
-
+# Keys are the policy names written by train_ppo.py and scripts/evaluate.py.
 POLICY_LABELS = {
-    "DG_Only": "DG Only\n(No CG)",
-    "Static_CG_NoDRX": "Static CG\n(Always-On)",
-    "Static_CG_WithDRX": "Static CG\n+ C-DRX",
-    "Heuristic_Adaptive": "Heuristic\nAdaptive",
-    "PPO_AI_Scheduler": "AI-Assisted\nPPO (Ours)",
+    "DG-Only+C-DRX": "DG Only\n+ C-DRX",
+    "Static-Aggressive-CG": "Static CG\nAggressive",
+    "Static-Conservative-CG": "Static CG\nConservative",
+    "Queue-Threshold": "Queue\nThreshold",
+    "DG-Only": "DG Only\n+ Cell-DTX",
+    "Static-CG-NoDRX": "Static CG\n(Always-On)",
+    "Static-CG+DRX": "Static CG\n+ C-DRX",
+    "Heuristic-Adaptive": "Heuristic\nAdaptive",
+    "PPO": "AI-Assisted\nPPO (Ours)",
+    "PPO+GRU": "PPO + GRU\n(Ours)",
+    "PPO+TCN": "PPO + TCN\n(Ours)",
 }
+POLICY_ORDER = list(POLICY_LABELS)
 
 POLICY_COLORS = {
-    "DG_Only": "#6c757d",
-    "Static_CG_NoDRX": "#d9534f",
-    "Static_CG_WithDRX": "#f0ad4e",
-    "Heuristic_Adaptive": "#5bc0de",
-    "PPO_AI_Scheduler": "#2ca02c",
+    "DG-Only+C-DRX": "#6c757d",
+    "Static-Aggressive-CG": "#8c1d18",
+    "Static-Conservative-CG": "#e377c2",
+    "Queue-Threshold": "#17becf",
+    "DG-Only": "#adb5bd",
+    "Static-CG-NoDRX": "#d9534f",
+    "Static-CG+DRX": "#f0ad4e",
+    "Heuristic-Adaptive": "#5bc0de",
+    "PPO": "#2ca02c",
+    "PPO+GRU": "#1b7837",
+    "PPO+TCN": "#7fbf7b",
 }
 
 
 def _ordered_policies(results: Dict[str, dict]) -> List[str]:
+    """Known policies in display order, followed by any others."""
     ordered = [p for p in POLICY_ORDER if p in results]
     extras = [p for p in results if p not in ordered]
     return ordered + extras
@@ -85,38 +95,13 @@ def plot_cg_waste_breakdown(
     labels = [POLICY_LABELS.get(p, p) for p in policies]
     x = np.arange(len(policies))
 
-    useful_pct = []
-    idle_pct = []
-    partial_pct = []
-    rep_pct = []
+    shares = [cg_prb_shares(results[p]) for p in policies]
+    useful_arr, idle_arr, partial_arr, rep_arr = (
+        np.array([s[key] * 100.0 for s in shares])
+        for key in ("useful", "idle", "partial", "repetition")
+    )
 
-    for p in policies:
-        m = results[p]
-        total_prbs = max(m.get("total_cg_prbs_allocated", 0.0), 1e-6)
-        if m.get("total_cg_prbs_allocated", 0.0) <= 0:
-            # DG-only has zero CG allocation
-            useful_pct.append(0.0)
-            idle_pct.append(0.0)
-            partial_pct.append(0.0)
-            rep_pct.append(0.0)
-            continue
-
-        u = m.get("prb_utilization_efficiency", 0.0) * 100.0
-        i = m.get("waste_share_idle", 0.0) * 100.0
-        pa = m.get("waste_share_partial", 0.0) * 100.0
-        r = m.get("waste_share_repetition", 0.0) * 100.0
-
-        useful_pct.append(u)
-        idle_pct.append(i)
-        partial_pct.append(pa)
-        rep_pct.append(r)
-
-    useful_arr = np.array(useful_pct)
-    idle_arr = np.array(idle_pct)
-    partial_arr = np.array(partial_pct)
-    rep_arr = np.array(rep_pct)
-
-    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    fig, ax = plt.subplots(figsize=(11.0, 5.0))
     width = 0.55
 
     ax.bar(x, useful_arr, width, label="Useful Payload PRBs", color="#2ca02c")
@@ -167,8 +152,8 @@ def plot_cg_waste_breakdown(
     ax.set_title("Configured Grant (CG) PRB Utilization vs. Resource Waste Decomposition")
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
-    ax.set_ylim(0, 115)
-    ax.legend(loc="upper right", ncol=2, frameon=True)
+    ax.set_ylim(0, 112)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=4, frameon=False)
 
     fig.tight_layout()
     fig.savefig(output_path)
@@ -185,13 +170,13 @@ def plot_latency_energy_pareto(
       Right: Combined UE + gNB Energy per MB bar comparison with sleep ratios.
     """
     policies = _ordered_policies(results)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.6))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(17.0, 5.2))
 
     # --- Left Panel: Latency vs UE Energy Pareto ---
     for p in policies:
         m = results[p]
-        lat_p99 = m.get("latency_p99_ms", 0.0)
-        ue_e = m.get("ue_energy_j_per_mb", 0.0)
+        lat_p99 = m["latency_p99_ms"]
+        ue_e = m["ue_energy_mj_per_mb"] / 1000.0
         color = POLICY_COLORS.get(p, "#1f77b4")
         label = POLICY_LABELS.get(p, p).replace("\n", " ")
         ax1.scatter(
@@ -216,16 +201,17 @@ def plot_latency_energy_pareto(
     ax1.set_ylabel("P99 Uplink Latency (ms)  [Lower is Better]")
     ax1.set_title("Latency vs. UE Energy Efficiency Trade-off")
     ax1.grid(True, alpha=0.35)
+    ax1.margins(x=0.18)  # Room for the point labels
 
     # --- Right Panel: Stacked UE + gNB Energy per MB ---
     x = np.arange(len(policies))
     labels = [POLICY_LABELS.get(p, p) for p in policies]
-    ue_vals = np.array([results[p].get("ue_energy_j_per_mb", 0.0) for p in policies])
-    gnb_vals = np.array([results[p].get("gnb_energy_j_per_mb", 0.0) for p in policies])
+    ue_vals = np.array([results[p]["ue_energy_mj_per_mb"] / 1000.0 for p in policies])
+    gnb_vals = np.array([results[p]["gnb_energy_mj_per_mb"] / 1000.0 for p in policies])
 
     width = 0.52
     ax2.bar(x, ue_vals, width, label="UE Energy (J/MB)", color="#1f77b4")
-    ax2.bar(x, gnb_vals, width, bottom=ue_vals, label="gNB Incremental Energy (J/MB)", color="#aec7e8")
+    ax2.bar(x, gnb_vals, width, bottom=ue_vals, label="gNB Energy (J/MB)", color="#aec7e8")
 
     for idx, p in enumerate(policies):
         tot = ue_vals[idx] + gnb_vals[idx]
@@ -233,7 +219,7 @@ def plot_latency_energy_pareto(
         ax2.text(
             idx,
             tot * 1.02 if tot > 0 else 0.1,
-            f"{tot:.2f} J/MB\n(Sleep {ue_sleep:.0f}%)",
+            f"{tot:.0f} J/MB\n(UE {ue_vals[idx]:.1f})\n(Sleep {ue_sleep:.0f}%)",
             ha="center",
             va="bottom",
             fontsize=7.8,
@@ -268,7 +254,7 @@ def plot_multi_kpi_summary(
     x = np.arange(len(policies))
     width = 0.36
 
-    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.2))
+    fig, axes = plt.subplots(2, 2, figsize=(17.0, 9.0))
 
     # (a) Latency
     ax = axes[0, 0]
@@ -344,15 +330,18 @@ def plot_multi_kpi_summary(
 
 def generate_all_plots(
     results_json_path: str | Path,
-    output_dir: str | Path = "results/figures",
+    output_dir: Optional[str | Path] = None,
 ) -> List[Path]:
-    """Load benchmark JSON results and render all three comparison figures."""
+    """
+    Load benchmark JSON results and render all three comparison figures, by default
+    into a ``figures`` directory next to the JSON file.
+    """
     results_path = Path(results_json_path)
-    out_dir = Path(output_dir)
+    out_dir = Path(output_dir) if output_dir is not None else results_path.parent / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with results_path.open("r", encoding="utf-8") as f:
-        results = json.load(f)
+        results = json.load(f)["results"]
 
     generated_files: List[Path] = []
 
@@ -372,20 +361,21 @@ def generate_all_plots(
 
 
 def main() -> None:
+    """Command-line entry point."""
     parser = argparse.ArgumentParser(
         description="Generate comparison charts from 5G NR PUSCH CG + DRX benchmark results."
     )
     parser.add_argument(
         "--results",
         type=str,
-        default="results/benchmark_results.json",
+        default="results/xr/benchmark_results.json",
         help="Path to benchmark_results.json produced by train_ppo.py",
     )
     parser.add_argument(
         "--out-dir",
         type=str,
-        default="results/figures",
-        help="Directory to save PNG figures",
+        default=None,
+        help="Directory to save PNG figures (default: figures/ next to the JSON file)",
     )
     args = parser.parse_args()
     files = generate_all_plots(args.results, args.out_dir)

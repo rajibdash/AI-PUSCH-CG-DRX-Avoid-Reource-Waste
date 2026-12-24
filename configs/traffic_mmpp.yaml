@@ -1,0 +1,10 @@
+# Author: Rajib Dash
+# Scenario C: bursty event-driven telemetry (MMPPBurstyTrafficGenerator arguments).
+traffic:
+  mmpp:
+    lambda_low_per_slot: 0.02
+    lambda_high_per_slot: 0.65
+    p_low_to_high: 0.015
+    p_high_to_low: 0.08
+    mean_packet_bytes: 512
+    pdb_ms: 20.0

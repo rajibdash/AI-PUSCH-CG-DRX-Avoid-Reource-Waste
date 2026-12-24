@@ -5,9 +5,11 @@ Shared-Carrier Multi-UE Gymnasium Environment for Joint CG & DTX/DRX Scheduling.
 
 Several UEs with heterogeneous traffic (XR, IIoT, bursty MMPP) and channel
 quality share one carrier. The agent configures a Configured Grant and C-DRX
-profile per UE plus one cell-level Cell-DTX/DRX period. Overlapping CG
+profile per UE plus separate cell-level Cell DTX and Cell DRX periods. Overlapping CG
 reservations beyond the carrier bandwidth are resolved by QoS priority and
 counted as PRB collisions.
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from src.env.nr_pusch_env import CellSimulator, WindowResult, sinr_to_obs
 from src.env.phy_channel import MAX_MCS_INDEX, ChannelConfig, PowerModelConfig, select_mcs
 
 PER_UE_OBS_DIM = 14
-CELL_OBS_DIM = 6
+CELL_OBS_DIM = 7
 MULTI_UE_CG_PRB_CHOICES = (0, 4, 8, 16, 24, 36, 48)
 
 
@@ -84,6 +86,8 @@ class MultiUEEnvConfig:
     total_carrier_prbs: int = 106
     cell_dtx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
     cell_dtx_on_ratio: float = 0.25
+    cell_drx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
+    cell_drx_on_ratio: float = 0.25
     ue_profiles: List[UEProfileConfig] = field(default_factory=default_ue_fleet)
     scheduler: SchedulerConfig = field(default_factory=default_multi_ue_scheduler)
     power: PowerModelConfig = field(default_factory=PowerModelConfig)
@@ -102,25 +106,28 @@ class MultiUENRPuschEnv(gym.Env):
     Multi-UE environment on a shared carrier.
 
     Action Space (MultiDiscrete): for each of the K UEs, five indices into the
-    `SchedulerConfig` codebooks, followed by one cell-level index:
+    `SchedulerConfig` codebooks, followed by two cell-level indices:
       per UE: [cg_period_idx, cg_prb_idx, cg_rep_idx, mcs_offset_idx, drx_profile_idx]
-      cell  : [cell_dtx_period_idx] into `cell_dtx_period_choices` (0 = always on)
+      cell  : [cell_dtx_period_idx, cell_drx_period_idx] into `cell_dtx_period_choices`
+              and `cell_drx_period_choices` (0 = always on)
     A CG period or PRB choice of 0 deactivates CG for that UE. The MCS is the
     link-adapted MCS for the UE's average SINR plus the selected offset.
 
-    Observation: K x 14 per-UE features followed by 6 cell features, all in [0, 1].
+    Observation: K x 14 per-UE features followed by 7 cell features, all in [0, 1].
       per UE: 0 buffer, 1 head-of-line delay / PDB, 2 arrival-rate EMA, 3 SINR,
               4 HARQ NACK-rate EMA, 5 pending HARQ retransmissions, 6 DRX active
               ratio, 7 CG idle ratio, 8 PRB waste ratio, 9 DG fallback ratio,
               10 priority weight, 11-13 arrival forecast (next slot probability,
               next-window probability, expected next-window bytes)
-      cell  : PRB load, PRB collision ratio, cell active ratio, mean buffer,
-              max head-of-line delay, CG-reserved PRB fraction
+      cell  : PRB load, PRB collision ratio, gNB transmitter active ratio,
+              mean buffer, max head-of-line delay, CG-reserved PRB fraction, gNB
+              receiver active ratio
     """
 
     metadata = {"render_modes": []}
 
     def __init__(self, config: Optional[MultiUEEnvConfig] = None) -> None:
+        """Build the cell simulator, one traffic source and channel per UE, and the spaces."""
         super().__init__()
         self.cfg = config or MultiUEEnvConfig()
         if not self.cfg.ue_profiles:
@@ -135,6 +142,8 @@ class MultiUENRPuschEnv(gym.Env):
             total_prbs=self.cfg.total_carrier_prbs,
             cell_dtx_period_choices=tuple(self.cfg.cell_dtx_period_choices),
             cell_dtx_on_ratio=self.cfg.cell_dtx_on_ratio,
+            cell_drx_period_choices=tuple(self.cfg.cell_drx_period_choices),
+            cell_drx_on_ratio=self.cfg.cell_drx_on_ratio,
         )
         weights = [p.priority_weight for p in self.cfg.ue_profiles]
         self._max_priority = max(weights)
@@ -162,7 +171,8 @@ class MultiUENRPuschEnv(gym.Env):
             len(self.sched.drx_profile_choices),
         ]
         self.action_space = spaces.MultiDiscrete(
-            per_ue_nvec * self.num_ues + [len(self.sched.cell_dtx_period_choices)]
+            per_ue_nvec * self.num_ues
+            + [len(self.sched.cell_dtx_period_choices), len(self.sched.cell_drx_period_choices)]
         )
         obs_dim = self.num_ues * PER_UE_OBS_DIM + CELL_OBS_DIM
         self.observation_space = spaces.Box(low=0.0, high=1.0, shape=(obs_dim,), dtype=np.float32)
@@ -174,6 +184,7 @@ class MultiUENRPuschEnv(gym.Env):
         seed: Optional[int] = None,
         options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """Start a new episode; the configured seed applies to the first reset only."""
         if seed is None and self._initial_seed is not None:
             seed = self._initial_seed
         self._initial_seed = None
@@ -202,10 +213,12 @@ class MultiUENRPuschEnv(gym.Env):
             )
         return {
             "per_ue": per_ue,
-            "cell_dtx_period_slots": int(sched.cell_dtx_period_choices[act[-1]]),
+            "cell_dtx_period_slots": int(sched.cell_dtx_period_choices[act[-2]]),
+            "cell_drx_period_slots": int(sched.cell_drx_period_choices[act[-1]]),
         }
 
     def _link_adapted_mcs(self, ue_id: int, num_prbs: int, repetitions: int, offset: int) -> int:
+        """MCS for the average SINR at this allocation width, shifted by the chosen offset."""
         channel_cfg = self.sim.channels[ue_id].cfg
         sinr = self.sim.telemetry[ue_id].sinr_avg_db
         if num_prbs > channel_cfg.power_limited_prbs:
@@ -214,6 +227,7 @@ class MultiUENRPuschEnv(gym.Env):
         return int(np.clip(mcs, 0, MAX_MCS_INDEX))
 
     def _apply_action(self, action: np.ndarray) -> None:
+        """Configure CG and C-DRX of every UE and the Cell DTX and Cell DRX patterns."""
         params = self.decode_action(action)
         for k, ue_params in enumerate(params["per_ue"]):
             if ue_params["cg_period_slots"] > 0 and ue_params["cg_prbs"] > 0:
@@ -232,13 +246,21 @@ class MultiUENRPuschEnv(gym.Env):
             if ue_params["drx_cycle_slots"] > 0:
                 mac_action["on_duration_slots"] = ue_params["drx_on_slots"]
             self.mac.apply_ai_action(k, mac_action)
-        self.mac.configure_cell_dtx(
-            self.sched.cell_dtx_config_for_period(params["cell_dtx_period_slots"])
+        dtx_period = params["cell_dtx_period_slots"]
+        drx_period = params["cell_drx_period_slots"]
+        self.mac.configure_cell(
+            dtx=self.sched.cell_pattern(
+                dtx_period, round(dtx_period * self.sched.cell_dtx_on_ratio)
+            ),
+            drx=self.sched.cell_pattern(
+                drx_period, round(drx_period * self.sched.cell_drx_on_ratio)
+            ),
         )
 
     def step(
         self, action: np.ndarray
     ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        """Apply one action and simulate one decision window."""
         self._apply_action(np.asarray(action, dtype=np.int64).reshape(-1))
         window = self.sim.run_window(self.cfg.decision_interval_slots)
         self._last_window = window
@@ -267,6 +289,7 @@ class MultiUENRPuschEnv(gym.Env):
         return summary
 
     def _compute_reward(self, window: WindowResult) -> Tuple[float, Dict[str, float]]:
+        """Combine priority-weighted QoS terms with cell-level energy and waste terms."""
         cfg = self.cfg
         w = cfg.reward_weights
         slots = float(window.slots)
@@ -316,6 +339,7 @@ class MultiUENRPuschEnv(gym.Env):
         return float(reward), {k: float(v) for k, v in terms.items()}
 
     def _get_obs(self) -> np.ndarray:
+        """Assemble the per-UE features followed by the cell features."""
         cfg = self.cfg
         window = self._last_window
         horizon = cfg.decision_interval_slots
@@ -360,7 +384,7 @@ class MultiUENRPuschEnv(gym.Env):
                 ]
             )
 
-        prb_load = collision = cell_active = cg_reserved = 0.0
+        prb_load = collision = tx_active = rx_active = cg_reserved = 0.0
         if window is not None:
             cell = window.cell
             capacity = window.slots * self.sched.total_prbs
@@ -368,8 +392,17 @@ class MultiUENRPuschEnv(gym.Env):
             cg_reserved = cell["cg_prbs_allocated"] / capacity
             if cell["cg_prbs_requested"] > 0:
                 collision = cell["cg_prbs_collided"] / cell["cg_prbs_requested"]
-            cell_active = window.cell_active_slots / window.slots
+            tx_active = window.cell_tx_active_slots / window.slots
+            rx_active = window.cell_rx_active_slots / window.slots
         features.extend(
-            [prb_load, collision, cell_active, float(np.mean(buffers)), max(hols), cg_reserved]
+            [
+                prb_load,
+                collision,
+                tx_active,
+                float(np.mean(buffers)),
+                max(hols),
+                cg_reserved,
+                rx_active,
+            ]
         )
         return np.clip(np.asarray(features, dtype=np.float32), 0.0, 1.0)

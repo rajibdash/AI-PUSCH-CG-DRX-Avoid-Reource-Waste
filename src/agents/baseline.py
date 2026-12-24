@@ -7,6 +7,8 @@ Provides non-AI benchmark policies matching the action interface of NRPuschCgDrx
   - StaticCGPolicy: Fixed CG periodicity, PRB allocation, and conservative MCS without DRX.
   - StaticCGWithDRXPolicy: Fixed CG aligned with UE C-DRX and Rel-18 gNB Cell-DTX/DRX.
   - HeuristicTrafficAwarePolicy: Rule-based adaptive policy using queue & arrival history.
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ class BaseSchedulerPolicy(ABC):
     """Abstract base policy compatible with NRPuschCgDrxEnv."""
 
     def __init__(self, name: str, scheduler: Optional[SchedulerConfig] = None) -> None:
+        """Store the display name and the codebooks used to encode actions."""
         self.name = name
         self.sched = scheduler or SchedulerConfig()
 
@@ -60,6 +63,7 @@ class BaseSchedulerPolicy(ABC):
         cg_reps: int,
         drx_cycle_slots: int,
         cell_dtx: bool,
+        cell_drx: bool,
     ) -> np.ndarray:
         """Encode physical parameters as the nearest MultiDiscrete action indices."""
         sched = self.sched
@@ -79,6 +83,7 @@ class BaseSchedulerPolicy(ABC):
                 _nearest_idx(sched.cg_rep_choices, cg_reps),
                 drx_idx,
                 1 if cell_dtx else 0,
+                1 if cell_drx else 0,
             ],
             dtype=np.int64,
         )
@@ -102,15 +107,20 @@ class DynamicGrantOnlyPolicy(BaseSchedulerPolicy):
         self,
         drx_cycle_slots: int = 16,
         cell_dtx_enabled: bool = True,
+        cell_drx_enabled: bool = True,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
+        """Build the fixed CG-disabled action."""
         super().__init__(name="DG-Only", scheduler=scheduler)
         # CG disabled; PRB / MCS / repetition entries are unused placeholders.
-        self._fixed_action = self._action(0, 0, 16, 1, drx_cycle_slots, cell_dtx_enabled)
+        self._fixed_action = self._action(
+            0, 0, 16, 1, drx_cycle_slots, cell_dtx_enabled, cell_drx_enabled
+        )
 
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
+        """Return the fixed action regardless of the observation."""
         return self._fixed_action.copy(), None
 
 
@@ -130,13 +140,17 @@ class StaticCGPolicy(BaseSchedulerPolicy):
         cg_reps: int = 1,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
+        """Build the fixed always-on CG action."""
         super().__init__(name="Static-CG-NoDRX", scheduler=scheduler)
-        # DRX and Cell-DTX disabled
-        self._fixed_action = self._action(cg_period_slots, cg_prbs, cg_mcs, cg_reps, 0, False)
+        # UE DRX, Cell DTX and Cell DRX disabled
+        self._fixed_action = self._action(
+            cg_period_slots, cg_prbs, cg_mcs, cg_reps, 0, False, False
+        )
 
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
+        """Return the fixed action regardless of the observation."""
         return self._fixed_action.copy(), None
 
 
@@ -155,16 +169,25 @@ class StaticCGWithDRXPolicy(BaseSchedulerPolicy):
         cg_reps: int = 1,
         drx_cycle_slots: int = 16,
         cell_dtx_enabled: bool = True,
+        cell_drx_enabled: bool = True,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
+        """Build the fixed CG + DRX action."""
         super().__init__(name="Static-CG+DRX", scheduler=scheduler)
         self._fixed_action = self._action(
-            cg_period_slots, cg_prbs, cg_mcs, cg_reps, drx_cycle_slots, cell_dtx_enabled
+            cg_period_slots,
+            cg_prbs,
+            cg_mcs,
+            cg_reps,
+            drx_cycle_slots,
+            cell_dtx_enabled,
+            cell_drx_enabled,
         )
 
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
+        """Return the fixed action regardless of the observation."""
         return self._fixed_action.copy(), None
 
 
@@ -185,7 +208,7 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
       obs[6]: recent CG idle ratio eta_idle (0..1)
       obs[7]: recent PRB waste ratio W_PRB (0..1)
       obs[8]: UE active ratio (0..1)
-      obs[9]: gNB active ratio (0..1)
+      obs[9]: gNB transmitter active ratio (0..1)
     """
 
     def __init__(
@@ -194,6 +217,7 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
         high_load_thresh: float = 0.35,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
+        """Set the CG idle ratio that suspends CG and the load that shortens its period."""
         super().__init__(name="Heuristic-Adaptive", scheduler=scheduler)
         self.idle_suspend_thresh = idle_suspend_thresh
         self.high_load_thresh = high_load_thresh
@@ -201,6 +225,7 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
+        """Pick MCS and repetitions from SINR, then CG period, PRBs and DRX cycle from load."""
         obs = np.asarray(observation, dtype=np.float32)
         buf_norm = float(obs[0]) if obs.size > 0 else 0.0
         hol_norm = float(obs[1]) if obs.size > 1 else 0.0
@@ -237,13 +262,13 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
             prbs = 16 if buf_norm > 0.15 else 8
             drx_cycle = 16
 
-        return self._action(period, prbs, mcs, reps, drx_cycle, True), None
+        return self._action(period, prbs, mcs, reps, drx_cycle, True, True), None
 
 
 def get_all_baselines(scheduler: Optional[SchedulerConfig] = None) -> List[BaseSchedulerPolicy]:
     """Instantiate the standard suite of non-AI benchmark policies."""
     return [
-        DynamicGrantOnlyPolicy(drx_cycle_slots=16, cell_dtx_enabled=True, scheduler=scheduler),
+        DynamicGrantOnlyPolicy(drx_cycle_slots=16, scheduler=scheduler),
         StaticCGPolicy(cg_period_slots=4, cg_prbs=32, cg_mcs=16, cg_reps=1, scheduler=scheduler),
         StaticCGWithDRXPolicy(
             cg_period_slots=8,
@@ -251,7 +276,6 @@ def get_all_baselines(scheduler: Optional[SchedulerConfig] = None) -> List[BaseS
             cg_mcs=16,
             cg_reps=1,
             drx_cycle_slots=16,
-            cell_dtx_enabled=True,
             scheduler=scheduler,
         ),
         HeuristicTrafficAwarePolicy(scheduler=scheduler),

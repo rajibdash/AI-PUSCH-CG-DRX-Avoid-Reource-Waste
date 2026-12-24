@@ -9,6 +9,8 @@ Implements exact simulation metrics for:
   - Effective Spectral Efficiency / Goodput per Allocated PRB (SE_eff)
   - MAC control & padding overhead ratio (O_MAC)
   - Latency percentiles (P50, P95, P99, P99.9) & 3GPP energy consumption (UE + gNB)
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
@@ -71,6 +73,26 @@ def prb_utilization_efficiency(payload_bytes: float, reserved_tbs_bytes: float) 
     return float(payload_bytes / reserved_tbs_bytes) if reserved_tbs_bytes > 0 else 0.0
 
 
+def cg_prb_shares(summary: Dict[str, float]) -> Dict[str, float]:
+    """
+    Split the allocated CG PRBs of a KPI summary into fractions that sum to 1.
+
+    Unlike the ``waste_share_*`` KPIs, which are fractions of the *wasted* PRBs,
+    these can be stacked on top of the useful share. All zero without CG PRBs.
+    """
+    allocated = summary.get("total_cg_prbs_allocated", 0.0)
+    keys = {
+        "useful": "cg_prbs_utilized",
+        "idle": "cg_prbs_wasted_idle",
+        "partial": "cg_prbs_wasted_partial",
+        "repetition": "cg_prbs_wasted_rep",
+    }
+    return {
+        name: float(summary.get(key, 0.0) / allocated) if allocated > 0 else 0.0
+        for name, key in keys.items()
+    }
+
+
 @dataclass
 class EpisodeMetricsTracker:
     """Accumulates slot-level MAC/PHY/Energy telemetry over an episode or evaluation run."""
@@ -79,18 +101,22 @@ class EpisodeMetricsTracker:
 
     total_slots: int = 0
     ue_slots: int = 0                   # Sum over slots of the number of UEs tracked
-    cell_active_slots: int = 0
+    cell_tx_active_slots: int = 0
+    cell_rx_active_slots: int = 0
     totals: Dict[str, float] = field(default_factory=dict)
     packet_delays_ms: List[float] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        """Start all counters at zero unless totals were passed in."""
         if not self.totals:
             self.totals = {key: 0.0 for key in _SUM_KEYS}
 
     def reset(self) -> None:
+        """Clear all counters at the start of an episode."""
         self.total_slots = 0
         self.ue_slots = 0
-        self.cell_active_slots = 0
+        self.cell_tx_active_slots = 0
+        self.cell_rx_active_slots = 0
         self.totals = {key: 0.0 for key in _SUM_KEYS}
         self.packet_delays_ms = []
 
@@ -98,7 +124,8 @@ class EpisodeMetricsTracker:
         """Ingest one slot dictionary (cell-level or per-UE) from NRMacScheduler.step_slot()."""
         self.total_slots += 1
         self.ue_slots += int(slot_stats.get("num_ues", 1))
-        self.cell_active_slots += int(bool(slot_stats.get("cell_rx_active", True)))
+        self.cell_tx_active_slots += int(slot_stats.get("cell_tx_active", True))
+        self.cell_rx_active_slots += int(slot_stats.get("cell_rx_active", True))
         totals = self.totals
         for key in _SUM_KEYS:
             totals[key] += slot_stats.get(key, 0)
@@ -192,7 +219,10 @@ class EpisodeMetricsTracker:
             "ue_sleep_ratio": float(1.0 - t["ue_awake_slots"] / ue_slots),
             "ue_tx_ratio": float(t["ue_tx_slots"] / ue_slots),
             "gnb_cell_dtx_sleep_ratio": float(
-                1.0 - self.cell_active_slots / max(1, self.total_slots)
+                1.0 - self.cell_tx_active_slots / max(1, self.total_slots)
+            ),
+            "gnb_cell_drx_sleep_ratio": float(
+                1.0 - self.cell_rx_active_slots / max(1, self.total_slots)
             ),
         }
 

@@ -11,9 +11,11 @@ generates publication-ready figures comparing policies across:
   4. Per-UE CG Utilization & C-DRX Sleep Comparison Heatmap/Grouped View
 
 Usage:
-    python src/utils/plot_multi_ue.py \
+    python -m src.utils.plot_multi_ue \
         --input results/multi_ue/multi_ue_benchmark_results.json \
         --output-dir results/multi_ue/figures
+
+Author: Rajib Dash
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ from typing import Any, Dict, List
 
 import matplotlib.pyplot as plt
 import numpy as np
+
+from src.utils.metrics import cg_prb_shares
 
 
 # Consistent styling for academic / technical plots
@@ -44,19 +48,19 @@ plt.rcParams.update({
 })
 
 POLICY_DISPLAY_NAMES = {
-    "PriorityDGOnlyMultiUE": "Priority DG-Only",
+    "PriorityDGOnly": "Priority DG-Only",
     "StaticMultiUECG": "Static Multi-UE CG",
-    "StaticMultiUECGWithDRX": "Static CG + C-DRX",
+    "StaticMultiUECG+DRX": "Static CG + C-DRX",
     "TrafficAwareMultiUE": "Traffic-Aware Heuristic",
-    "MultiUE_PPO": "Multi-UE PPO (AI)",
+    "PPO-MultiUE-CG-DRX": "Multi-UE PPO (AI)",
 }
 
 POLICY_COLORS = {
-    "PriorityDGOnlyMultiUE": "#6c757d",
+    "PriorityDGOnly": "#6c757d",
     "StaticMultiUECG": "#d9534f",
-    "StaticMultiUECGWithDRX": "#f0ad4e",
+    "StaticMultiUECG+DRX": "#f0ad4e",
     "TrafficAwareMultiUE": "#0275d8",
-    "MultiUE_PPO": "#2ca02c",
+    "PPO-MultiUE-CG-DRX": "#2ca02c",
 }
 
 
@@ -72,10 +76,12 @@ def load_results(path: Path) -> Dict[str, Any]:
 
 
 def _label(policy_key: str) -> str:
+    """Display name of a policy."""
     return POLICY_DISPLAY_NAMES.get(policy_key, policy_key)
 
 
 def _color(policy_key: str, idx: int) -> str:
+    """Color of a policy; unknown policies cycle through a fallback palette."""
     fallback = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948"]
     return POLICY_COLORS.get(policy_key, fallback[idx % len(fallback)])
 
@@ -92,22 +98,14 @@ def plot_cell_cg_waste_and_collisions(
     labels = [_label(p) for p in policies]
     x = np.arange(len(policies))
 
-    useful = np.array([results[p]["cell"].get("prb_utilization_eff", 0.0) * 100.0 for p in policies])
-    idle_w = np.array([results[p]["cell"].get("idle_waste_share", 0.0) * 100.0 for p in policies])
-    pad_w = np.array([results[p]["cell"].get("padding_waste_share", 0.0) * 100.0 for p in policies])
-    rep_w = np.array([results[p]["cell"].get("repetition_waste_share", 0.0) * 100.0 for p in policies])
+    shares = [cg_prb_shares(results[p]) for p in policies]
+    useful, idle_w, pad_w, rep_w = (
+        np.array([s[key] * 100.0 for s in shares])
+        for key in ("useful", "idle", "partial", "repetition")
+    )
 
-    # Normalize minor floating rounding so stacked bars reach 100% when CG PRBs > 0
-    totals = useful + idle_w + pad_w + rep_w
-    for i, t in enumerate(totals):
-        if t > 0:
-            useful[i] = useful[i] * 100.0 / t
-            idle_w[i] = idle_w[i] * 100.0 / t
-            pad_w[i] = pad_w[i] * 100.0 / t
-            rep_w[i] = rep_w[i] * 100.0 / t
-
-    cg_idle_ratio = np.array([results[p]["cell"].get("cg_idle_ratio", 0.0) * 100.0 for p in policies])
-    collision_rate = np.array([results[p]["cell"].get("prb_collision_rate", 0.0) * 100.0 for p in policies])
+    cg_idle_ratio = np.array([results[p]["cg_idle_ratio"] * 100.0 for p in policies])
+    collision_rate = np.array([results[p]["prb_collision_ratio"] * 100.0 for p in policies])
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.2))
 
@@ -217,14 +215,14 @@ def plot_per_class_qos_latency(
                 if u.get("traffic_type", "unknown").upper() == t_class
             ]
             if ue_list:
-                p95_vals.append(float(np.mean([u.get("p95_latency_ms", 0.0) for u in ue_list])))
-                p99_vals.append(float(np.mean([u.get("p99_latency_ms", 0.0) for u in ue_list])))
+                p95_vals.append(float(np.mean([u["latency_p95_ms"] for u in ue_list])))
+                p99_vals.append(float(np.mean([u["latency_p99_ms"] for u in ue_list])))
             else:
                 p95_vals.append(0.0)
                 p99_vals.append(0.0)
 
         w = 0.36
-        b95 = ax.bar(x - w / 2, p95_vals, w, label="P95 Latency", color="#76b7b2")
+        ax.bar(x - w / 2, p95_vals, w, label="P95 Latency", color="#76b7b2")
         b99 = ax.bar(x + w / 2, p99_vals, w, label="P99 Tail Latency", color="#f28e2b")
 
         for rect in b99:
@@ -253,6 +251,7 @@ def plot_per_class_qos_latency(
         ax.set_xticks(x)
         ax.set_xticklabels(labels, rotation=22, ha="right")
         ax.grid(axis="y", linestyle="--", alpha=0.35)
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.3)  # Keep the legend clear of the bars
         ax.legend(loc="upper right", frameon=True, framealpha=0.85)
 
     fig.suptitle("Multi-UE QoS Latency Differentiation by Traffic Class", fontsize=12, fontweight="bold", y=1.02)
@@ -268,17 +267,18 @@ def plot_energy_latency_pareto(
 ) -> Path:
     """
     Figure 3: Cell-Wide P99 Latency vs. Total UE Energy Consumption,
-    sized by C-DRX Sleep Ratio and annotated with gNB Cell-DTX Sleep Ratio.
+    sized by C-DRX Sleep Ratio and annotated with gNB Cell DTX / DRX Sleep Ratios.
     """
     policies = list(results.keys())
     fig, ax = plt.subplots(figsize=(8.2, 5.4))
 
     for idx, p in enumerate(policies):
-        cell = results[p]["cell"]
-        p99 = float(cell.get("p99_latency_ms", 0.0))
-        ue_energy_j = float(cell.get("total_ue_energy_mj", 0.0)) / 1000.0
-        ue_sleep = float(cell.get("ue_drx_sleep_ratio", 0.0)) * 100.0
-        gnb_sleep = float(cell.get("gnb_cell_dtx_sleep_ratio", 0.0)) * 100.0
+        cell = results[p]
+        p99 = float(cell["latency_p99_ms"])
+        ue_energy_j = float(cell["ue_energy_mj"]) / 1000.0
+        ue_sleep = float(cell["ue_sleep_ratio"]) * 100.0
+        gnb_dtx = float(cell["gnb_cell_dtx_sleep_ratio"]) * 100.0
+        gnb_drx = float(cell["gnb_cell_drx_sleep_ratio"]) * 100.0
 
         marker_size = 140.0 + ue_sleep * 4.5
         c = _color(p, idx)
@@ -292,15 +292,15 @@ def plot_energy_latency_pareto(
             edgecolors="black",
             linewidths=1.1,
             zorder=4,
-            label=f"{_label(p)} (UE Sleep: {ue_sleep:.0f}%, gNB DTX: {gnb_sleep:.0f}%)",
+            label=f"{_label(p)} (UE Sleep: {ue_sleep:.0f}%, Cell DTX: {gnb_dtx:.0f}%, DRX: {gnb_drx:.0f}%)",
         )
         ax.annotate(
-            f"{_label(p)}\n(gNB Sleep: {gnb_sleep:.0f}%)",
+            f"{_label(p)}\n(Cell DTX {gnb_dtx:.0f}% / DRX {gnb_drx:.0f}%)",
             (p99, ue_energy_j),
             textcoords="offset points",
             xytext=(8, 6),
             fontsize=8.5,
-            fontweight="bold" if p == "MultiUE_PPO" else "normal",
+            fontweight="bold" if p == "PPO-MultiUE-CG-DRX" else "normal",
         )
 
     ax.set_title("Multi-UE Energy–Latency Trade-Off (Lower-Left is Optimal)")
@@ -347,8 +347,8 @@ def plot_per_ue_heatmap(
     for j, p in enumerate(policies):
         ue_list = results[p].get("per_ue", [])
         for i in range(min(n_ues, len(ue_list))):
-            sleep_matrix[i, j] = ue_list[i].get("ue_drx_sleep_ratio", 0.0) * 100.0
-            util_matrix[i, j] = ue_list[i].get("prb_utilization_eff", 0.0) * 100.0
+            sleep_matrix[i, j] = ue_list[i]["ue_sleep_ratio"] * 100.0
+            util_matrix[i, j] = ue_list[i]["prb_utilization_efficiency"] * 100.0
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 4.8))
 
@@ -414,6 +414,7 @@ def generate_all_multi_ue_figures(input_path: Path, output_dir: Path) -> List[Pa
 
 
 def main() -> None:
+    """Command-line entry point."""
     parser = argparse.ArgumentParser(
         description="Plot Multi-UE 5G NR PUSCH CG + DTX/DRX benchmark results."
     )
