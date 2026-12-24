@@ -91,39 +91,36 @@ def test_forecaster_wrapper_observes_every_slot() -> None:
     assert env.observation_space.contains(obs)
 
 
-def test_shared_policy_treats_ues_alike_and_reloads(tmp_path) -> None:
-    import torch
-    from stable_baselines3 import PPO
+def test_per_ue_view_matches_the_original_environment() -> None:
+    from stable_baselines3.common.vec_env import DummyVecEnv
 
-    from src.env.multi_ue_env import MultiUENRPuschEnv
-    from src.models.shared_ue_policy import SharedUEPolicy
+    from src.env.multi_ue_env import MultiUEEnvConfig, MultiUENRPuschEnv
+    from src.models.per_ue_ppo import PerUEVecEnv
 
-    env = MultiUENRPuschEnv()
-    layout = {"num_ues": 6, "per_ue_dim": 14, "hidden": 16}
-    model = PPO(SharedUEPolicy, env, policy_kwargs=layout, n_steps=16, batch_size=16, seed=0)
-    torch.nn.init.normal_(model.policy.mlp_extractor.ue_head[-1].weight)  # Leave the uniform start
+    def make() -> MultiUENRPuschEnv:
+        return MultiUENRPuschEnv(MultiUEEnvConfig(episode_slots=60, seed=5))
 
-    # 6 UEs x 14 features = 84 entries, followed by the cell features
-    obs = torch.rand(3, env.observation_space.shape[0])
-    order = [3, 1, 2, 0, 5, 4]
-    swapped = torch.cat([obs[:, :84].reshape(3, 6, 14)[:, order].flatten(1), obs[:, 84:]], dim=1)
-
-    # Logits of all action heads, joined in action order
-    def logits(policy, x):
-        out = policy.get_distribution(x).distribution
-        return torch.cat([d.logits for d in out], dim=1)
-
-    per_ue = int(env.action_space.nvec[:5].sum())
-    base = logits(model.policy, obs)
-    ues = base[:, : 6 * per_ue].reshape(3, 6, per_ue)
-    # Reordering the UEs must reorder their actions and leave the cell actions unchanged.
-    expected = torch.cat([ues[:, order].flatten(1), base[:, 6 * per_ue :]], dim=1)
-    torch.testing.assert_close(logits(model.policy, swapped), expected)
-
-    # A saved policy must be rebuilt with the same layout and weights.
-    model.save(tmp_path / "shared.zip")
-    loaded = PPO.load(tmp_path / "shared.zip")
-    torch.testing.assert_close(logits(loaded.policy, obs), base)
+    env, view = make(), PerUEVecEnv(DummyVecEnv([make]))
+    obs, _ = env.reset()
+    rows = view.reset()
+    assert rows.shape == (7, 36)  # 6 UEs + 1 cell agent; 14 own + 7 cell + 14 mean + 1 flag
+    rng = np.random.default_rng(0)
+    for step in range(3):
+        # Features of UE 2 must reach agent 2, and the last agent must be the cell.
+        np.testing.assert_allclose(rows[2, :14], obs[28:42])
+        assert list(rows[:, -1]) == [0] * 6 + [1]
+        actions = rng.integers(0, view.action_space.nvec, size=(7, 7))
+        flat = np.concatenate([actions[:6, :5].ravel(), actions[6, 5:]])
+        obs, reward, _, truncated, info = env.step(flat)
+        rows, rewards, dones, infos = view.step(actions)
+        # Same simulation; the shares of the UEs add up to the cell reward.
+        np.testing.assert_allclose(rewards[:6], info["ue_rewards"], rtol=1e-5)
+        assert rewards[:6].sum() == pytest.approx(reward, rel=1e-5)
+        assert rewards[6] == pytest.approx(reward / 6, rel=1e-5)
+    # At the end every agent needs its own last observation for bootstrapping.
+    assert truncated and dones.all()
+    np.testing.assert_allclose(infos[2]["terminal_observation"][:14], obs[28:42])
+    assert all(row["TimeLimit.truncated"] for row in infos)
 
 
 def test_unknown_ppo_setting_is_rejected() -> None:
@@ -159,6 +156,7 @@ def test_multi_ue_pipeline(monkeypatch, tmp_path, small_config) -> None:
     _run(monkeypatch, train_multi_ue, "--config", small_config, "--output-dir", tmp_path)
     results_path = tmp_path / "multi_ue_benchmark_results.json"
     assert "PPO-MultiUE-CG-DRX" in json.loads(results_path.read_text())
+    assert (tmp_path / "ppo_agent.zip").exists()
     figures = generate_all_multi_ue_figures(results_path, tmp_path / "figures")
     assert len(figures) == 4 and all(f.stat().st_size > 0 for f in figures)
 

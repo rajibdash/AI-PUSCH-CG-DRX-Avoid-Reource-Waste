@@ -93,27 +93,22 @@ def main() -> None:
     # 2. PPO agent
     if not args.skip_ppo:
         # Imported here so that --skip-ppo does not load PyTorch.
+        from src.models.per_ue_ppo import PerUEAgent, PerUEVecEnv
         from src.models.ppo_agent import resolve_ppo_config, train_ppo_agent
-        from src.models.shared_ue_policy import SharedUEPolicy
 
         ppo_cfg = resolve_ppo_config(cfg.get("ppo"), cfg.get("ppo_multi_ue"))
         print(f"[Train] Training multi-UE PPO for {int(ppo_cfg['total_timesteps']):,} timesteps ...")
-        model, normalizer = train_ppo_agent(
+        model, _ = train_ppo_agent(
             # A different seed per environment makes their experience diverse.
             [lambda rank=rank: make_env(seed + rank) for rank in range(int(ppo_cfg["n_envs"]))],
             ppo_cfg,
             out_dir,
             seed=seed,
-            # One network for all UEs learns faster than a flat MLP over 32 actions.
-            policy=SharedUEPolicy,
-            policy_kwargs={
-                "num_ues": sample_env.num_ues,
-                "per_ue_dim": sample_env.per_ue_obs_dim,
-                "hidden": int(ppo_cfg["net_arch"][0]),
-            },
+            # Reward every UE for its own share, so that PPO can treat them differently.
+            vec_wrapper=PerUEVecEnv,
         )
         results["PPO-MultiUE-CG-DRX"] = evaluate_policy(
-            model, make_env, episodes, seed + 500, normalizer
+            PerUEAgent(model, sample_env.num_ues), make_env, episodes, seed + 500
         )
 
     # 3. Summary and JSON export

@@ -39,16 +39,17 @@ ppo:
   eval_freq: 10000
 
 ppo_multi_ue:                # Overrides of `ppo` for scripts/train_multi_ue.py
-  # One update changes 32 action dimensions at once, so steps must stay small:
-  # watch train/approx_kl (healthy: about 0.01-0.03).
-  total_timesteps: 65536     # The reward levels off well before this
+  # Every UE is an agent with its own share of the reward (src/models/per_ue_ppo.py),
+  # so each decision yields one sample per UE plus one for the cell.
+  total_timesteps: 32768     # Decisions of the whole cell
   n_envs: 4
   subprocess: true           # One process per environment
   learning_rate: 0.0003
-  n_steps: 256
+  n_steps: 128
+  batch_size: 512
   n_epochs: 5
   gamma: 0.9                 # Actions affect only the next few 10 ms decisions
-  ent_coef: 0.001
-  target_kl: 0.03
-  net_arch: [128]            # Hidden width of the network shared by all UEs
-  norm_obs: false            # Features are already in [0, 1]; required for weight sharing
+  ent_coef: 0.003
+  target_kl: 0.03            # Watch train/approx_kl (healthy: about 0.01-0.03)
+  net_arch: [128, 128]
+  norm_obs: false            # Features are already in [0, 1]

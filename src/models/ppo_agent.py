@@ -13,14 +13,13 @@ Author: Rajib Dash
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import gymnasium as gym
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.policies import ActorCriticPolicy
-from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNormalize
+from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecEnv, VecNormalize
 
 EnvFn = Callable[[], gym.Env]
 
@@ -89,15 +88,15 @@ def train_ppo_agent(
     seed: int = 42,
     eval_env_fn: Optional[EnvFn] = None,
     verbose: int = 1,
-    policy: str | Type[ActorCriticPolicy] = "MlpPolicy",
-    policy_kwargs: Optional[Dict[str, Any]] = None,
+    vec_wrapper: Optional[Callable[[VecEnv], VecEnv]] = None,
 ) -> Tuple[PPO, VecNormalize]:
     """
     Train PPO on `env_fns` and save the agent, its normalizer and logs to `output_dir`.
 
     The returned normalizer is frozen, ready to normalize evaluation observations.
     With `eval_env_fn`, the best intermediate model is kept in ``best_model/``.
-    `policy_kwargs` replaces the default ``net_arch`` for custom `policy` classes.
+    `vec_wrapper` may change the vectorized environment, e.g. into one agent per UE;
+    ``total_timesteps`` counts decisions of the original environments either way.
     """
     cfg = resolve_ppo_config(ppo_cfg)
     out = Path(output_dir)
@@ -105,21 +104,22 @@ def train_ppo_agent(
 
     # 1. Training environments. Separate processes pay off when one step is slow to simulate.
     vec_env_cls = SubprocVecEnv if cfg["subprocess"] else DummyVecEnv
+    # fn=fn binds each function now; a plain closure would use the last one for all.
+    base_env: VecEnv = vec_env_cls([lambda fn=fn: Monitor(fn()) for fn in env_fns])
+    if vec_wrapper is not None:
+        base_env = vec_wrapper(base_env)
     vec_env = VecNormalize(
-        # fn=fn binds each function now; a plain closure would use the last one for all.
-        vec_env_cls([lambda fn=fn: Monitor(fn()) for fn in env_fns]),
+        base_env,
         norm_obs=bool(cfg["norm_obs"]),
         norm_reward=bool(cfg["norm_reward"]),
         clip_obs=10.0,
         gamma=float(cfg["gamma"]),
     )
     # 2. The PPO model
-    if policy_kwargs is None:
-        policy_kwargs = {"net_arch": [int(n) for n in cfg["net_arch"]]}
     model = PPO(
-        policy,
+        "MlpPolicy",
         vec_env,
-        policy_kwargs=policy_kwargs,
+        policy_kwargs={"net_arch": [int(n) for n in cfg["net_arch"]]},
         target_kl=None if cfg["target_kl"] is None else float(cfg["target_kl"]),
         tensorboard_log=str(out / "tb_logs"),
         seed=seed,
@@ -152,7 +152,8 @@ def train_ppo_agent(
         )
 
     # 4. Train, then freeze the normalizer so that evaluation cannot change it.
-    model.learn(total_timesteps=int(cfg["total_timesteps"]), callback=callbacks)
+    agents_per_env = vec_env.num_envs // len(env_fns)
+    model.learn(int(cfg["total_timesteps"]) * agents_per_env, callback=callbacks)
     vec_env.training = False
     vec_env.norm_reward = False
     # The model is useless without its normalizer, so save both.

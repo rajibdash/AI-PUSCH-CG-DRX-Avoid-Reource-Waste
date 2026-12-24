@@ -74,8 +74,10 @@ class MultiUERewardWeights:
     w_violation: float = 3.0
     w_ue_energy: float = 0.35
     w_gnb_energy: float = 0.25
-    w_cg_idle: float = 1.2
-    w_prb_waste: float = 0.9
+    # CG waste is charged mainly per PRB: a high cost per idle occasion makes PPO give up
+    # CG before it finds good settings, a low cost per PRB leads to oversized grants.
+    w_cg_idle: float = 0.3
+    w_prb_waste: float = 1.5
     w_prb_collision: float = 1.5
     w_signaling: float = 0.1
 
@@ -287,12 +289,13 @@ class MultiUENRPuschEnv(gym.Env):
         self._apply_action(np.asarray(action, dtype=np.int64).reshape(-1))
         window = self.sim.run_window(self.cfg.decision_interval_slots)
         self._last_window = window
-        reward, terms = self._compute_reward(window)
+        ue_rewards, terms = self._compute_reward(window)
+        reward = float(ue_rewards.sum())
 
         # Scheduling has no natural end, so an episode is truncated, never terminated.
         terminated = False
         truncated = self.sim.slot >= self.cfg.episode_slots
-        info: Dict[str, Any] = {"reward_terms": terms}
+        info: Dict[str, Any] = {"reward_terms": terms, "ue_rewards": ue_rewards}
         if truncated:
             info["episode_summary"] = self.episode_summary()
         return self._get_obs(), reward, terminated, truncated, info
@@ -313,60 +316,70 @@ class MultiUENRPuschEnv(gym.Env):
         summary["per_ue"] = per_ue
         return summary
 
-    def _compute_reward(self, window: WindowResult) -> Tuple[float, Dict[str, float]]:
-        """Combine priority-weighted QoS terms with cell-level energy and waste terms."""
+    def _compute_reward(self, window: WindowResult) -> Tuple[np.ndarray, Dict[str, float]]:
+        """
+        Return the reward share of every UE and the cell-wide reward terms.
+
+        The shares add up to the reward of the cell. QoS terms are weighted by UE
+        priority; energy, waste and signaling count for the UE that caused them.
+        """
         cfg = self.cfg
         w = cfg.reward_weights
         slots = float(window.slots)
         slot_ms = self.sched.slot_duration_ms
         cell = window.cell
+        # Largest possible values per window: they scale the costs to 0..1 per cell.
+        ue_slots = slots * self.num_ues
+        max_ue_energy = ue_slots * cfg.power.ue_max_slot_energy_mj(slot_ms)
+        max_gnb_energy = slots * cfg.power.gnb_max_slot_energy_mj(self.sched.total_prbs, slot_ms)
+        prb_slots = slots * self.sched.total_prbs
 
-        # QoS terms: average over the UEs, weighted by priority.
-        throughput = delay = violation = 0.0
+        shares = []
         for k, rec in enumerate(window.per_ue):
-            share = self._weight_share[k]
+            weight = self._weight_share[k]
             delays = rec["completed_packet_delays_slots"]
             mean_delay = float(np.mean(delays)) if delays else 0.0
             # The head-of-line delay exposes a stalled queue even if nothing was delivered.
             hol = float(self.mac.ues[k].head_of_line_delay_slots)
             finished = rec["completed_packets"] + rec["dropped_packets"]
-            throughput += share * rec["delivered_bytes"] / cfg.throughput_norm_bytes
-            # Capped at 2 delay budgets so that one stuck UE cannot dominate the reward.
-            delay += share * min(2.0, max(mean_delay, hol) / self.sim.pdb_slots(k))
-            if finished > 0:
-                violation += share * (rec["dropped_packets"] + rec["late_packets"]) / finished
+            missed = rec["dropped_packets"] + rec["late_packets"]
+            wasted_prbs = (
+                rec["cg_prbs_wasted_idle"]
+                + rec["cg_prbs_wasted_partial"]
+                + rec["cg_prbs_wasted_rep"]
+            )
+            requested = cell["cg_prbs_requested"]
+            shares.append(
+                {
+                    "throughput": weight * rec["delivered_bytes"] / cfg.throughput_norm_bytes,
+                    # Capped at 2 delay budgets so that one stuck UE cannot dominate.
+                    "delay": weight * min(2.0, max(mean_delay, hol) / self.sim.pdb_slots(k)),
+                    "violation": weight * missed / finished if finished > 0 else 0.0,
+                    "ue_energy": rec["ue_energy_mj"] / max_ue_energy,
+                    # The gNB serves all UEs, so its energy is divided equally.
+                    "gnb_energy": cell["gnb_energy_mj"] / max_gnb_energy / self.num_ues,
+                    "cg_idle": rec["cg_occasions_idle"] / ue_slots,
+                    "prb_waste": wasted_prbs / prb_slots,
+                    "prb_collision": rec["cg_prbs_collided"] / requested if requested > 0 else 0.0,
+                    "signaling": rec["pdcch_dci_count"] / ue_slots,
+                }
+            )
 
-        # Cell terms: each is divided by its maximum per window, giving values from 0 to 1.
-        wasted_prbs = (
-            cell["cg_prbs_wasted_idle"] + cell["cg_prbs_wasted_partial"] + cell["cg_prbs_wasted_rep"]
-        )
-        requested = cell["cg_prbs_requested"]
-        terms = {
-            "throughput": throughput,
-            "delay": delay,
-            "violation": violation,
-            "ue_energy": cell["ue_energy_mj"]
-            / (slots * self.num_ues * cfg.power.ue_max_slot_energy_mj(slot_ms)),
-            "gnb_energy": cell["gnb_energy_mj"]
-            / (slots * cfg.power.gnb_max_slot_energy_mj(self.sched.total_prbs, slot_ms)),
-            "cg_idle": cell["cg_occasions_idle"] / (slots * self.num_ues),
-            "prb_waste": wasted_prbs / (slots * self.sched.total_prbs),
-            "prb_collision": cell["cg_prbs_collided"] / requested if requested > 0 else 0.0,
-            "signaling": cell["pdcch_dci_count"] / (slots * self.num_ues),
-        }
         # Throughput is rewarded; every other term is a cost.
-        reward = (
-            w.w_throughput * terms["throughput"]
-            - w.w_delay * terms["delay"]
-            - w.w_violation * terms["violation"]
-            - w.w_ue_energy * terms["ue_energy"]
-            - w.w_gnb_energy * terms["gnb_energy"]
-            - w.w_cg_idle * terms["cg_idle"]
-            - w.w_prb_waste * terms["prb_waste"]
-            - w.w_prb_collision * terms["prb_collision"]
-            - w.w_signaling * terms["signaling"]
-        )
-        return float(reward), {k: float(v) for k, v in terms.items()}
+        ue_rewards = [
+            w.w_throughput * s["throughput"]
+            - w.w_delay * s["delay"]
+            - w.w_violation * s["violation"]
+            - w.w_ue_energy * s["ue_energy"]
+            - w.w_gnb_energy * s["gnb_energy"]
+            - w.w_cg_idle * s["cg_idle"]
+            - w.w_prb_waste * s["prb_waste"]
+            - w.w_prb_collision * s["prb_collision"]
+            - w.w_signaling * s["signaling"]
+            for s in shares
+        ]
+        terms = {key: float(sum(s[key] for s in shares)) for key in shares[0]}
+        return np.asarray(ue_rewards, dtype=np.float64), terms
 
     def _get_obs(self) -> np.ndarray:
         """Assemble the per-UE features followed by the cell features."""

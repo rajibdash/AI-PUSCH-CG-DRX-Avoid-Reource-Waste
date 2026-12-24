@@ -86,8 +86,8 @@ multi_ue:                            # MultiUEEnvConfig; other settings are shar
     w_violation: 3.0
     w_ue_energy: 0.35
     w_gnb_energy: 0.25
-    w_cg_idle: 1.2
-    w_prb_waste: 0.9
+    w_cg_idle: 0.3                   # Per idle occasion; low, since waste is charged per PRB
+    w_prb_waste: 1.5                 # Favors small, well-filled grants over large ones
     w_prb_collision: 1.5
     w_signaling: 0.1
   ue_profiles:                       # UEProfileConfig; optional traffic_params per UE
