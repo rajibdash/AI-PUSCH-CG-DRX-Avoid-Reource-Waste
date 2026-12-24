@@ -31,15 +31,24 @@ ppo:
   ent_coef: 0.015
   vf_coef: 0.5
   max_grad_norm: 0.5
+  target_kl: null            # Early stop of an update; null = off
+  subprocess: false          # One process per training environment
   net_arch: [128, 128]
   norm_obs: true
   norm_reward: true
   eval_freq: 10000
 
-ppo_multi_ue:                # Overrides of `ppo` for train_multi_ue.py
-  total_timesteps: 50000
-  n_envs: 2
-  n_steps: 1024
-  batch_size: 128
-  ent_coef: 0.01
-  net_arch: [256, 256]
+ppo_multi_ue:                # Overrides of `ppo` for scripts/train_multi_ue.py
+  # One update changes 32 action dimensions at once, so steps must stay small:
+  # watch train/approx_kl (healthy: about 0.01-0.03).
+  total_timesteps: 65536     # The reward levels off well before this
+  n_envs: 4
+  subprocess: true           # One process per environment
+  learning_rate: 0.0003
+  n_steps: 256
+  n_epochs: 5
+  gamma: 0.9                 # Actions affect only the next few 10 ms decisions
+  ent_coef: 0.001
+  target_kl: 0.03
+  net_arch: [128]            # Hidden width of the network shared by all UEs
+  norm_obs: false            # Features are already in [0, 1]; required for weight sharing

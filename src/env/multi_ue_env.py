@@ -25,8 +25,10 @@ from src.env.mac_scheduler import SchedulerConfig
 from src.env.nr_pusch_env import CellSimulator, WindowResult, sinr_to_obs
 from src.env.phy_channel import MAX_MCS_INDEX, ChannelConfig, PowerModelConfig, select_mcs
 
+# Sizes of the two observation blocks; the class docstring lists every feature.
 PER_UE_OBS_DIM = 14
 CELL_OBS_DIM = 7
+# Smaller steps than the single-UE codebook, because six UEs share the carrier.
 MULTI_UE_CG_PRB_CHOICES = (0, 4, 8, 16, 24, 36, 48)
 
 
@@ -48,6 +50,7 @@ class UEProfileConfig:
 
 def default_ue_fleet() -> List[UEProfileConfig]:
     """Heterogeneous default fleet: 2 XR, 2 IIoT and 2 bursty MMPP UEs."""
+    # (traffic type, priority weight, mean SINR in dB): each pair has a good and a poor link.
     specs = [
         ("xr", 1.5, 16.0),
         ("xr", 1.5, 12.0),
@@ -84,6 +87,7 @@ class MultiUEEnvConfig:
     episode_slots: int = 2000
     decision_interval_slots: int = 20
     total_carrier_prbs: int = 106
+    # Cell sleep patterns in slots: period 0 = always on, otherwise awake for on_ratio of it.
     cell_dtx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
     cell_dtx_on_ratio: float = 0.25
     cell_drx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
@@ -95,6 +99,7 @@ class MultiUEEnvConfig:
     channel: ChannelConfig = field(default_factory=ChannelConfig)  # mean SINR set per UE
     seed: Optional[int] = None
 
+    # Scales that map raw byte counts to about [0, 1] in observations and rewards.
     buffer_norm_bytes: float = 16000.0
     arrival_window_slots: int = 100
     throughput_norm_bytes: float = 4000.0
@@ -137,6 +142,8 @@ class MultiUENRPuschEnv(gym.Env):
         self.cell_obs_dim = CELL_OBS_DIM
         self._initial_seed = self.cfg.seed
 
+        # The carrier size and cell patterns are set at environment level; copy them into the
+        # scheduler configuration so that the MAC and the action decoder agree.
         self.sched = replace(
             self.cfg.scheduler,
             total_prbs=self.cfg.total_carrier_prbs,
@@ -147,22 +154,27 @@ class MultiUENRPuschEnv(gym.Env):
         )
         weights = [p.priority_weight for p in self.cfg.ue_profiles]
         self._max_priority = max(weights)
+        # Shares sum to 1, so the QoS reward terms do not grow with the number of UEs.
         self._weight_share = np.asarray(weights, dtype=np.float64) / float(np.sum(weights))
 
+        # All UEs run in one simulator and compete for the same PRBs.
         self.sim = CellSimulator(
             scheduler=self.sched,
             power=self.cfg.power,
             traffic_specs=[(p.traffic_type, dict(p.traffic_params)) for p in self.cfg.ue_profiles],
             channel_configs=[
+                # Same fading model for every UE, but an individual link quality.
                 replace(self.cfg.channel, mean_sinr_db=p.mean_sinr_db)
                 for p in self.cfg.ue_profiles
             ],
             priority_weights=weights,
             arrival_window_slots=self.cfg.arrival_window_slots,
         )
+        # Shortcuts to objects that observations and KPIs read often.
         self.mac = self.sim.mac
         self.tracker = self.sim.tracker
 
+        # Number of options of each per-UE action, in the order decode_action() expects.
         per_ue_nvec = [
             len(self.sched.cg_period_choices),
             len(self.sched.cg_prb_choices),
@@ -176,6 +188,7 @@ class MultiUENRPuschEnv(gym.Env):
         )
         obs_dim = self.num_ues * PER_UE_OBS_DIM + CELL_OBS_DIM
         self.observation_space = spaces.Box(low=0.0, high=1.0, shape=(obs_dim,), dtype=np.float32)
+        # Statistics of the previous decision window; None until the first step.
         self._last_window: Optional[WindowResult] = None
 
     def reset(
@@ -185,10 +198,13 @@ class MultiUENRPuschEnv(gym.Env):
         options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Start a new episode; the configured seed applies to the first reset only."""
+        # Use the configured seed once. Later resets continue the random stream, so training
+        # episodes differ from each other.
         if seed is None and self._initial_seed is not None:
             seed = self._initial_seed
         self._initial_seed = None
         super().reset(seed=seed)
+        # Derive the simulator seed from the environment generator for full reproducibility.
         self.sim.reset(seed=int(self.np_random.integers(0, 2**31 - 1)))
         self._last_window = None
         return self._get_obs(), {}
@@ -199,6 +215,8 @@ class MultiUENRPuschEnv(gym.Env):
         sched = self.sched
         per_ue = []
         for k in range(self.num_ues):
+            # Five consecutive indices per UE: period, PRBs, repetitions, MCS offset, DRX
+            # profile.
             p, b, r, m, d = act[5 * k : 5 * k + 5]
             on_slots, cycle_slots = sched.drx_profile_choices[d]
             per_ue.append(
@@ -213,6 +231,7 @@ class MultiUENRPuschEnv(gym.Env):
             )
         return {
             "per_ue": per_ue,
+            # The last two entries of the action belong to the cell, not to a UE.
             "cell_dtx_period_slots": int(sched.cell_dtx_period_choices[act[-2]]),
             "cell_drx_period_slots": int(sched.cell_drx_period_choices[act[-1]]),
         }
@@ -221,6 +240,7 @@ class MultiUENRPuschEnv(gym.Env):
         """MCS for the average SINR at this allocation width, shifted by the chosen offset."""
         channel_cfg = self.sim.channels[ue_id].cfg
         sinr = self.sim.telemetry[ue_id].sinr_avg_db
+        # A wide allocation spreads the limited UE power over more PRBs, lowering the SINR.
         if num_prbs > channel_cfg.power_limited_prbs:
             sinr -= 10.0 * np.log10(num_prbs / channel_cfg.power_limited_prbs)
         mcs = select_mcs(sinr, self.sched.dg_target_bler, repetitions) + offset
@@ -230,6 +250,7 @@ class MultiUENRPuschEnv(gym.Env):
         """Configure CG and C-DRX of every UE and the Cell DTX and Cell DRX patterns."""
         params = self.decode_action(action)
         for k, ue_params in enumerate(params["per_ue"]):
+            # CG needs both a period and PRBs; index 0 of either codebook switches it off.
             if ue_params["cg_period_slots"] > 0 and ue_params["cg_prbs"] > 0:
                 mac_action: Dict[str, Any] = {
                     "cg_active": True,
@@ -242,10 +263,12 @@ class MultiUENRPuschEnv(gym.Env):
                 }
             else:
                 mac_action = {"cg_active": False}
+            # DRX is configured with or without CG; a cycle of 0 keeps the UE awake.
             mac_action["drx_cycle_slots"] = ue_params["drx_cycle_slots"]
             if ue_params["drx_cycle_slots"] > 0:
                 mac_action["on_duration_slots"] = ue_params["drx_on_slots"]
             self.mac.apply_ai_action(k, mac_action)
+        # Cell-wide patterns: the awake part of a period is period x on_ratio.
         dtx_period = params["cell_dtx_period_slots"]
         drx_period = params["cell_drx_period_slots"]
         self.mac.configure_cell(
@@ -266,6 +289,7 @@ class MultiUENRPuschEnv(gym.Env):
         self._last_window = window
         reward, terms = self._compute_reward(window)
 
+        # Scheduling has no natural end, so an episode is truncated, never terminated.
         terminated = False
         truncated = self.sim.slot >= self.cfg.episode_slots
         info: Dict[str, Any] = {"reward_terms": terms}
@@ -277,6 +301,7 @@ class MultiUENRPuschEnv(gym.Env):
         """Cell-level KPIs plus a per-UE breakdown."""
         summary: Dict[str, Any] = dict(self.tracker.summary())
         per_ue = []
+        # Label the KPIs of each UE with its traffic class and priority.
         for profile, tracker in zip(self.cfg.ue_profiles, self.sim.ue_trackers):
             entry: Dict[str, Any] = {
                 "ue_id": profile.ue_id,
@@ -296,18 +321,22 @@ class MultiUENRPuschEnv(gym.Env):
         slot_ms = self.sched.slot_duration_ms
         cell = window.cell
 
+        # QoS terms: average over the UEs, weighted by priority.
         throughput = delay = violation = 0.0
         for k, rec in enumerate(window.per_ue):
             share = self._weight_share[k]
             delays = rec["completed_packet_delays_slots"]
             mean_delay = float(np.mean(delays)) if delays else 0.0
+            # The head-of-line delay exposes a stalled queue even if nothing was delivered.
             hol = float(self.mac.ues[k].head_of_line_delay_slots)
             finished = rec["completed_packets"] + rec["dropped_packets"]
             throughput += share * rec["delivered_bytes"] / cfg.throughput_norm_bytes
+            # Capped at 2 delay budgets so that one stuck UE cannot dominate the reward.
             delay += share * min(2.0, max(mean_delay, hol) / self.sim.pdb_slots(k))
             if finished > 0:
                 violation += share * (rec["dropped_packets"] + rec["late_packets"]) / finished
 
+        # Cell terms: each is divided by its maximum per window, giving values from 0 to 1.
         wasted_prbs = (
             cell["cg_prbs_wasted_idle"] + cell["cg_prbs_wasted_partial"] + cell["cg_prbs_wasted_rep"]
         )
@@ -325,6 +354,7 @@ class MultiUENRPuschEnv(gym.Env):
             "prb_collision": cell["cg_prbs_collided"] / requested if requested > 0 else 0.0,
             "signaling": cell["pdcch_dci_count"] / (slots * self.num_ues),
         }
+        # Throughput is rewarded; every other term is a cost.
         reward = (
             w.w_throughput * terms["throughput"]
             - w.w_delay * terms["delay"]
@@ -347,10 +377,13 @@ class MultiUENRPuschEnv(gym.Env):
         buffers: List[float] = []
         hols: List[float] = []
 
+        # 1. Per-UE features
         for k in range(self.num_ues):
             ue = self.mac.ues[k]
             tel = self.sim.telemetry[k]
             drx_active = cg_idle = prb_waste = dg_fallback = 0.0
+            # Ratios of the last window stay 0 when their denominator is 0 or no window exists
+            # yet.
             if window is not None:
                 rec = window.per_ue[k]
                 drx_active = rec["ue_awake_slots"] / window.slots
@@ -360,6 +393,7 @@ class MultiUENRPuschEnv(gym.Env):
                     prb_waste = 1.0 - rec["cg_prbs_utilized"] / rec["cg_prbs_allocated"]
                 if rec["payload_bytes_transmitted"] > 0:
                     dg_fallback = rec["dg_payload_bytes"] / rec["payload_bytes_transmitted"]
+            # Arrival forecast estimated from the recent arrival history.
             p_next, p_horizon, exp_bytes = tel.heuristic_forecast(horizon)
             buffer_norm = ue.buffer_bytes / cfg.buffer_norm_bytes
             hol_norm = ue.head_of_line_delay_slots / self.sim.pdb_slots(k)
@@ -384,9 +418,11 @@ class MultiUENRPuschEnv(gym.Env):
                 ]
             )
 
+        # 2. Cell features
         prb_load = collision = tx_active = rx_active = cg_reserved = 0.0
         if window is not None:
             cell = window.cell
+            # PRB-slots the carrier offered during the window.
             capacity = window.slots * self.sched.total_prbs
             prb_load = (cell["cg_prbs_allocated"] + cell["dg_prbs_allocated"]) / capacity
             cg_reserved = cell["cg_prbs_allocated"] / capacity
@@ -405,4 +441,5 @@ class MultiUENRPuschEnv(gym.Env):
                 rx_active,
             ]
         )
+        # Overloaded queues can exceed their scale; clip to the declared observation space.
         return np.clip(np.asarray(features, dtype=np.float32), 0.0, 1.0)

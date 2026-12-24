@@ -17,19 +17,21 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+# Make the `src` package importable when the script is run from any directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import matplotlib  # noqa: E402
 
+# Render to files without a display; must be set before pyplot is imported.
 matplotlib.use("Agg")
 
 from src.baselines import get_benchmark_baselines, get_readme_baselines  # noqa: E402
+from src.env.nr_pusch_env import make_env  # noqa: E402
 from src.models.traffic_predictor import TrafficForecasterService  # noqa: E402
 from src.utils.config import apply_overrides, build_env_config, load_config  # noqa: E402
 from src.utils.evaluation import SINGLE_UE_COLUMNS, evaluate_policy, format_table  # noqa: E402
-from src.utils.plotting import generate_all_plots  # noqa: E402
-from src.utils.visualizer import plot_latency_cdf, plot_slot_trace, record_trace  # noqa: E402
-from train_ppo import make_env  # noqa: E402
+from src.visualization.plotting import generate_all_plots  # noqa: E402
+from src.visualization.visualizer import plot_latency_cdf, plot_slot_trace, record_trace  # noqa: E402
 
 
 class _NormalizedPolicy:
@@ -61,6 +63,7 @@ def main() -> None:
     parser.add_argument("--output-dir", help="Default: <output_dir>/<traffic>/evaluation")
     args = parser.parse_args()
 
+    # Precedence from low to high: default YAML files, --config files, options.
     cfg = apply_overrides(
         load_config(args.config),
         {
@@ -76,6 +79,7 @@ def main() -> None:
     figures = out / "figures"
     figures.mkdir(parents=True, exist_ok=True)
 
+    # 1. Collect the policies: baselines and, if given, the trained agent.
     get_baselines = get_readme_baselines if args.readme_baselines_only else get_benchmark_baselines
     policies: Dict[str, Any] = {p.name: p for p in get_baselines(env_cfg.scheduler)}
     forecaster = TrafficForecasterService.load(args.predictor) if args.predictor else None
@@ -86,6 +90,7 @@ def main() -> None:
         name = "PPO" if forecaster is None else f"PPO+{forecaster.cfg.architecture.upper()}"
         policies[name] = _NormalizedPolicy(model, normalizer)
 
+    # 2. Evaluate all of them on the same seeds and collect every packet delay.
     results: Dict[str, Dict[str, Any]] = {}
     delays: Dict[str, List[float]] = {}
     for name, policy in policies.items():
@@ -96,6 +101,7 @@ def main() -> None:
         )
     print(format_table(results, SINGLE_UE_COLUMNS))
 
+    # 3. Save the KPIs in the format that plotting.py reads.
     results_path = out / "benchmark_results.json"
     results_path.write_text(
         json.dumps(
@@ -112,6 +118,7 @@ def main() -> None:
         encoding="utf-8",
     )
 
+    # 4. Draw the figures: KPI charts, latency CDF and one slot trace.
     files = generate_all_plots(results_path, figures)
     env = make_env(env_cfg, forecaster)
     pdb_ms = env.unwrapped.sim.traffic[0].pdb_ms

@@ -53,8 +53,10 @@ def compute_tbs_bytes(num_prbs: int, mcs_index: int, re_per_prb: int = 150) -> i
     """Transport block size in bytes: floor(N_PRB * N_RE * R * Q_m), byte aligned."""
     if num_prbs <= 0:
         return 0
+    # Information bits = resource elements x spectral efficiency, rounded down to bytes.
     mcs = int(np.clip(mcs_index, 0, MAX_MCS_INDEX))
     n_info = num_prbs * re_per_prb * MCS_SE_TABLE[mcs]
+    # 24 bits is the smallest transport block size in TS 38.214.
     tbs_bits = max(24, int(np.floor(n_info / 8.0)) * 8)
     return tbs_bits // 8
 
@@ -65,7 +67,9 @@ def prbs_for_bytes(payload_bytes: int, mcs_index: int, re_per_prb: int = 150) ->
         return 0
     mcs = int(np.clip(mcs_index, 0, MAX_MCS_INDEX))
     bits_per_prb = re_per_prb * MCS_SE_TABLE[mcs]
+    # Closed-form estimate ...
     n = max(1, int(np.ceil(payload_bytes * 8.0 / bits_per_prb)))
+    # ... corrected upwards, because the transport block size is rounded down to bytes.
     while compute_tbs_bytes(n, mcs, re_per_prb) < payload_bytes:
         n += 1
     return n
@@ -89,8 +93,11 @@ def compute_bler(
     gain_db_per_doubling: float = 3.0,
 ) -> float:
     """Block error rate from a logistic SINR-to-BLER curve with combining gain."""
+    # Repetitions and retransmissions raise the effective SINR.
     effective = sinr_db + combining_gain_db(num_combined, gain_db_per_doubling)
+    # Distance in dB from the 50% BLER point, scaled by the steepness of the curve.
     exponent = BLER_STEEPNESS_PER_DB * (effective - required_sinr_db(mcs_index))
+    # Limit the exponent to avoid a floating-point overflow.
     bler = 1.0 / (1.0 + np.exp(np.clip(exponent, -60.0, 60.0)))
     return float(np.clip(bler, BLER_FLOOR, BLER_CEIL))
 
@@ -133,6 +140,7 @@ class UplinkChannel:
         """Split unit channel power between line-of-sight and scatter by the K-factor."""
         self.cfg = config or ChannelConfig()
         self.rng = rng if rng is not None else np.random.default_rng()
+        # K = 0 means no line of sight, i.e. Rayleigh fading.
         if self.cfg.rician_k_db is None:
             k_lin = 0.0
         else:
@@ -146,11 +154,13 @@ class UplinkChannel:
 
     def _draw_scatter(self) -> complex:
         """Draw a unit-power complex Gaussian sample."""
+        # Variance 0.5 in each of the real and imaginary parts gives unit power.
         return complex(self.rng.normal(0.0, np.sqrt(0.5)), self.rng.normal(0.0, np.sqrt(0.5)))
 
     def _update_fading_db(self) -> None:
         """Convert the current complex gain to a power gain in dB."""
         h = self._los + self._scatter_scale * self._scatter
+        # The floor avoids log(0) in a perfect fade.
         self.fading_db = float(10.0 * np.log10(max(abs(h) ** 2, 1e-6)))
 
     def reset(self, rng: Optional[np.random.Generator] = None) -> None:
@@ -163,6 +173,7 @@ class UplinkChannel:
     def step(self) -> float:
         """Advance the fading process by one slot and return the fading gain in dB."""
         rho = float(np.clip(self.cfg.ar1_rho, 0.0, 1.0))
+        # Weights rho and sqrt(1 - rho^2) keep the average scatter power at 1.
         self._scatter = rho * self._scatter + np.sqrt(1.0 - rho**2) * self._draw_scatter()
         self._update_fading_db()
         return self.fading_db
@@ -170,12 +181,14 @@ class UplinkChannel:
     def sinr_db(self, num_prbs: Optional[int] = None) -> float:
         """Instantaneous per-PRB SINR for an allocation of `num_prbs` PRBs."""
         sinr = self.cfg.mean_sinr_db + self.fading_db
+        # Beyond the power limit, doubling the PRBs costs 3 dB per PRB.
         if num_prbs and num_prbs > self.cfg.power_limited_prbs:
             sinr -= 10.0 * np.log10(num_prbs / self.cfg.power_limited_prbs)
         return float(np.clip(sinr, self.cfg.min_sinr_db, self.cfg.max_sinr_db))
 
     def tx_power_dbm(self, num_prbs: int, max_power_dbm: float) -> float:
         """Radiated power needed for `num_prbs` PRBs, capped at `max_power_dbm`."""
+        # At or above the power limit the UE already transmits at maximum power.
         if num_prbs <= 0 or num_prbs >= self.cfg.power_limited_prbs:
             return max_power_dbm
         return float(max_power_dbm - 10.0 * np.log10(self.cfg.power_limited_prbs / num_prbs))
@@ -232,12 +245,14 @@ class PowerModelConfig:
         slot_duration_ms: float,
     ) -> float:
         """gNB energy for one slot (W x ms = mJ)."""
+        # Start from the sleep power, then add the share of each direction that is awake.
         awake_w = self.gnb_active_w - self.gnb_micro_sleep_w
         power_w = self.gnb_micro_sleep_w
         if tx_active:
             power_w += self.gnb_tx_power_share * awake_w
         if rx_active:
             power_w += (1.0 - self.gnb_tx_power_share) * awake_w
+            # Baseband processing scales with the PRBs actually received.
             power_w += self.gnb_per_prb_w * processed_prbs
         return power_w * slot_duration_ms
 

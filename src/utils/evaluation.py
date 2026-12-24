@@ -43,6 +43,7 @@ def evaluate_policy(
     env = env_fn()
 
     for episode in range(n_episodes):
+        # A fixed seed per episode gives all policies identical conditions.
         obs, _ = env.reset(seed=base_seed + episode)
         if hasattr(policy, "reset"):
             policy.reset()
@@ -57,16 +58,20 @@ def evaluate_policy(
             obs, reward, terminated, truncated, info = env.step(action)
             total_reward += float(reward)
             done = terminated or truncated
+        # The environment adds the KPI summary to the last step of the episode.
         rewards.append(total_reward)
         summaries.append(info["episode_summary"])
+        # `unwrapped` reaches the tracker through any environment wrapper.
         if delays_ms is not None:
             delays_ms.extend(env.unwrapped.tracker.packet_delays_ms)
 
+    # Average over episodes
     result: Dict[str, Any] = {
         "mean_reward": float(np.mean(rewards)),
         "std_reward": float(np.std(rewards)),
         **_mean_numeric(summaries),
     }
+    # Multi-UE only: zip() regroups the rows from per episode to per UE.
     if "per_ue" in summaries[0]:
         result["per_ue"] = [
             {**ue_rows[0], **_mean_numeric(ue_rows), "ue_id": ue_rows[0]["ue_id"]}
@@ -109,10 +114,12 @@ MULTI_UE_COLUMNS: Tuple[Column, ...] = (
 
 def format_table(results: Dict[str, Dict[str, Any]], columns: Sequence[Column]) -> str:
     """Render KPI results as a Markdown table."""
+    # Header and alignment row: policy names left, numbers right
     lines = [
         "| Policy | " + " | ".join(c[0] for c in columns) + " |",
         "| :--- |" + " ---: |" * len(columns),
     ]
+    # One row per policy, e.g. ratios scaled by 100 for percent columns
     for name, kpis in results.items():
         cells = [format(kpis[key] * scale, fmt) for _, key, scale, fmt in columns]
         lines.append(f"| {name} | " + " | ".join(cells) + " |")

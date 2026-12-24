@@ -39,6 +39,7 @@ def _nearest_idx(options: Sequence[int], target: float) -> int:
 def _nearest_active_idx(options: Sequence[int], target: float) -> int:
     """Return index of the non-zero entry in `options` closest to `target`."""
     arr = np.asarray(options, dtype=np.float64)
+    # An infinite distance excludes 0, which would disable the function.
     dist = np.where(arr > 0, np.abs(arr - target), np.inf)
     return int(np.argmin(dist))
 
@@ -67,6 +68,8 @@ class BaseSchedulerPolicy(ABC):
     ) -> np.ndarray:
         """Encode physical parameters as the nearest MultiDiscrete action indices."""
         sched = self.sched
+        # A requested CG period or DRX cycle must never round to "disabled", hence the separate
+        # lookup for active values.
         if cg_period_slots > 0:
             period_idx = _nearest_active_idx(sched.cg_period_choices, cg_period_slots)
         else:
@@ -75,6 +78,7 @@ class BaseSchedulerPolicy(ABC):
             drx_idx = _nearest_active_idx(sched.drx_cycle_choices, drx_cycle_slots)
         else:
             drx_idx = _nearest_idx(sched.drx_cycle_choices, 0)
+        # Same order as the action space of NRPuschCgDrxEnv
         return np.array(
             [
                 period_idx,
@@ -121,6 +125,7 @@ class DynamicGrantOnlyPolicy(BaseSchedulerPolicy):
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
         """Return the fixed action regardless of the observation."""
+        # A copy, so that callers cannot modify the stored action.
         return self._fixed_action.copy(), None
 
 
@@ -174,6 +179,7 @@ class StaticCGWithDRXPolicy(BaseSchedulerPolicy):
     ) -> None:
         """Build the fixed CG + DRX action."""
         super().__init__(name="Static-CG+DRX", scheduler=scheduler)
+        # The action never changes, so encode it only once.
         self._fixed_action = self._action(
             cg_period_slots,
             cg_prbs,
@@ -227,6 +233,7 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
         """Pick MCS and repetitions from SINR, then CG period, PRBs and DRX cycle from load."""
         obs = np.asarray(observation, dtype=np.float32)
+        # Read the needed features; defaults cover shorter observation vectors.
         buf_norm = float(obs[0]) if obs.size > 0 else 0.0
         hol_norm = float(obs[1]) if obs.size > 1 else 0.0
         arr_norm = float(obs[2]) if obs.size > 2 else 0.0
@@ -235,6 +242,7 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
 
         # 1. Link Adaptation: map normalized SINR [-5, 30] dB to safe MCS & repetitions
         sinr_db = -5.0 + sinr_norm * 35.0
+        # Poor links: low MCS and repetitions. Good links: high MCS, sent once.
         if sinr_db < 2.0:
             mcs, reps = 4, 4
         elif sinr_db < 8.0:
@@ -247,6 +255,7 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
             mcs, reps = 27, 1
 
         # 2. CG Periodicity & DRX Cycle Selection
+        # Either a filled queue or many recent arrivals counts as load.
         load_score = max(buf_norm, arr_norm)
         if load_score < 0.03 and cg_idle_ratio > self.idle_suspend_thresh and hol_norm < 0.2:
             # Deep lull: suspend CG (fall back to DG) and maximize sleep
@@ -267,6 +276,7 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
 
 def get_all_baselines(scheduler: Optional[SchedulerConfig] = None) -> List[BaseSchedulerPolicy]:
     """Instantiate the standard suite of non-AI benchmark policies."""
+    # From no CG to static CG, CG with sleep, and adaptive control
     return [
         DynamicGrantOnlyPolicy(drx_cycle_slots=16, scheduler=scheduler),
         StaticCGPolicy(cg_period_slots=4, cg_prbs=32, cg_mcs=16, cg_reps=1, scheduler=scheduler),

@@ -1,6 +1,14 @@
-# ai-pusch-cg-drx-scheduler
+<div align="center">
 
-AI-Assisted Joint Configured Grant (CG) &amp; DTX/DRX Uplink (PUSCH) Scheduling, reducing resource waste.
+# AI-Assisted Joint Configured Grant (CG) & DTX/DRX Uplink (PUSCH) Scheduler and Simulator for 5G NR
+
+Reducing Configured Grant resource waste, latency and energy use with reinforcement learning.
+
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/) [![Gymnasium](https://img.shields.io/badge/Gymnasium-0.29%2B-0081A5)](https://gymnasium.farama.org/) [![Stable-Baselines3](https://img.shields.io/badge/Stable--Baselines3-PPO-4B8BBE)](https://stable-baselines3.readthedocs.io/) [![3GPP Rel-18](https://img.shields.io/badge/3GPP-Rel--18-005EB8)](#18-references) [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+
+</div>
+
+---
 
 ## Focus and optimization
 
@@ -11,9 +19,9 @@ AI-Assisted Joint Configured Grant (CG) &amp; DTX/DRX Uplink (PUSCH) Scheduling,
 
 ```bash
 pip install -r requirements.txt
-python train_ppo.py --traffic xr --skip-ppo     # compare the baselines, no training
-python scripts/evaluate.py --traffic xr         # same, plus all figures
-python train_ppo.py --traffic xr                # train and benchmark the PPO agent
+python scripts/train_ppo.py --traffic xr --skip-ppo   # compare the baselines, no training
+python scripts/evaluate.py --traffic xr               # same, plus all figures
+python scripts/train_ppo.py --traffic xr              # train and benchmark the PPO agent
 ```
 
 See [Installation](#10-installation) and [Usage](#11-usage) for details.
@@ -33,7 +41,7 @@ See [Installation](#10-installation) and [Usage](#11-usage) for details.
 **Repository and roadmap**
 
 - [8. GitHub Repository Structure](#8-github-repository-structure)
-- [9. Step-by-Step Implementation Roadmap (Draft) - Could be changed during implementation?](#9-step-by-step-implementation-roadmap-draft---could-be-changed-during-implementation)
+- [9. Step-by-Step Implementation Roadmap](#9-step-by-step-implementation-roadmap)
 
 **Using the simulator**
 
@@ -308,7 +316,7 @@ Your GitHub simulation repository should automatically generate the following ev
 ## 8. GitHub Repository Structure
 
 ```text
-ai-pusch-cg-drx-scheduler/
+AI-PUSCH-CG-DRX-Avoid-Reource-Waste/
 ├── README.md                     # Project overview, installation, quickstart & results
 ├── LICENSE                       # MIT License
 ├── requirements.txt              # torch, gymnasium, stable-baselines3, numpy, scipy, matplotlib, pyyaml, tensorboard, pytest
@@ -320,8 +328,6 @@ ai-pusch-cg-drx-scheduler/
 │   └── train_ppo.yaml            # Hyperparameters for GRU predictor & PPO agent
 ├── src/                          # Each package below also has an __init__.py
 │   ├── __init__.py
-│   ├── agents/
-│   │   └── baseline.py           # Single-UE baselines (DG-Only, Static CG, CG+DRX, Heuristic)
 │   ├── env/
 │   │   ├── nr_pusch_env.py       # Single UE Gymnasium environment (step, reset, state/reward calculation)
 │   │   ├── mac_scheduler.py      # 3GPP CG Type 1/2, DG fallback, BSR & HARQ state machine
@@ -331,35 +337,42 @@ ai-pusch-cg-drx-scheduler/
 │   │   └── traffic_models.py     # XR, IIoT, MMPP bursty & multi-UE traffic generators
 │   ├── models/
 │   │   ├── traffic_predictor.py  # PyTorch GRU/TCN arrival & burst size predictor
-│   │   └── ppo_agent.py          # Multi-discrete Actor-Critic network & PPO trainer
+│   │   ├── pretraining.py        # Predictor pre-training on synthetic traces
+│   │   ├── ppo_agent.py          # Multi-discrete Actor-Critic network & PPO trainer
+│   │   └── shared_ue_policy.py   # Multi-UE Actor-Critic with weights shared across UEs
 │   ├── baselines/
+│   │   ├── policies.py           # Single-UE baselines (DG-Only, Static CG, CG+DRX, Heuristic)
 │   │   ├── static_cg.py          # Static CG + DRX baselines
 │   │   ├── dynamic_grant.py      # Pure DG baseline
-│   │   └── heuristic_sched.py    # Queue-threshold rule-based baseline
-│   └── utils/
-│       ├── config.py             # YAML loading, merging & validation
-│       ├── evaluation.py         # Policy rollouts & KPI tables
-│       ├── metrics.py            # KPI & CG waste trackers (idle ratio, PRB waste, tail latency)
+│   │   ├── heuristic_sched.py    # Queue-threshold rule-based baseline
+│   │   └── multi_ue.py           # Multi-UE reference policies
+│   ├── utils/
+│   │   ├── config.py             # YAML loading, merging & validation
+│   │   ├── evaluation.py         # Policy rollouts & KPI tables
+│   │   └── metrics.py            # KPI & CG waste trackers (idle ratio, PRB waste, tail latency)
+│   └── visualization/
 │       ├── plot_multi_ue.py      # Multi-UE CG waste, collision, QoS & heatmap visualizer
 │       ├── plotting.py           # Single-UE CG waste & Pareto frontier visualizer
 │       └── visualizer.py         # Latency CDF & slot-level Gantt trace plotter
 ├── scripts/
 │   ├── train_predictor.py        # Pre-train traffic predictor on offline traces
-│   ├── train_rl.py               # Train PPO agent in nr_pusch_env
+│   ├── train_ppo.py              # Single-UE YAML-driven benchmark & PPO training runner
+│   ├── train_multi_ue.py         # Multi-UE baseline benchmark & PPO training runner
+│   ├── train_rl.py               # Train PPO agent in nr_pusch_env (alias of train_ppo.py)
 │   └── evaluate.py               # Run benchmarks & generate comparison plots
-├── tests/
-│   ├── __init__.py
-│   ├── test_drx_timers.py        # Unit tests for 3GPP C-DRX & Cell-DTX state transitions
-│   ├── test_cg_waste.py          # Unit tests verifying CG waste & TBS padding calculations
-│   ├── test_env_step.py          # Gymnasium API compliance & determinism tests
-│   └── test_pipeline.py          # Predictor, PPO, script & figure end-to-end tests
-├── train_multi_ue.py             # Multi-UE baseline benchmark & PPO training runner
-└── train_ppo.py                  # Single-UE YAML-driven benchmark & PPO training runner
+└── tests/
+    ├── __init__.py
+    ├── test_drx_timers.py        # Unit tests for 3GPP C-DRX & Cell-DTX state transitions
+    ├── test_cg_waste.py          # Unit tests verifying CG waste & TBS padding calculations
+    ├── test_env_step.py          # Gymnasium API compliance & determinism tests
+    └── test_pipeline.py          # Predictor, PPO, script & figure end-to-end tests
 ```
 
 ---
 
-## 9. Step-by-Step Implementation Roadmap (Draft) - Could be changed during implementation?
+## 9. Step-by-Step Implementation Roadmap
+
+> Draft: details may change during implementation. Section 14 shows the current status.
 
 1. **Phase 1 — Core 3GPP MAC/PHY & DRX Simulator (Weeks 1–2):**
    * Implement `phy_channel.py`, `drx_controller.py`, and `mac_scheduler.py` with exact slot-level ($\Delta t = 0.5\text{ ms}$) state transitions.
@@ -401,15 +414,15 @@ Run every command from the repository root. Results go to `results/`, which git 
 
 | Task | Command |
 | :--- | :--- |
-| Compare the baselines (no training) | `python train_ppo.py --traffic xr --skip-ppo` |
-| Train and benchmark PPO | `python train_ppo.py --traffic xr --timesteps 150000` |
-| Same, with the traffic predictor in the loop | `python train_ppo.py --traffic xr --train-predictor --predictor-arch gru` |
-| Multi-UE cell: baselines and PPO | `python train_multi_ue.py --timesteps 50000` |
+| Compare the baselines (no training) | `python scripts/train_ppo.py --traffic xr --skip-ppo` |
+| Train and benchmark PPO | `python scripts/train_ppo.py --traffic xr --timesteps 150000` |
+| Same, with the traffic predictor in the loop | `python scripts/train_ppo.py --traffic xr --train-predictor --predictor-arch gru` |
+| Multi-UE cell: baselines and PPO | `python scripts/train_multi_ue.py` |
 | Train and score only the predictor | `python scripts/train_predictor.py --traffic iiot --arch tcn` |
 | Benchmark baselines and draw all figures | `python scripts/evaluate.py --traffic xr` |
 | Same, including a trained agent | `python scripts/evaluate.py --traffic xr --model-dir results/xr` |
-| Redraw the figures of a benchmark | `python -m src.utils.plotting --results results/xr/benchmark_results.json` |
-| Draw the multi-UE figures | `python -m src.utils.plot_multi_ue` |
+| Redraw the figures of a benchmark | `python -m src.visualization.plotting --results results/xr/benchmark_results.json` |
+| Draw the multi-UE figures | `python -m src.visualization.plot_multi_ue` |
 | Follow training in TensorBoard | `tensorboard --logdir results` |
 
 `--traffic` accepts `xr`, `iiot` or `mmpp`. `scripts/train_rl.py` is an alias of `train_ppo.py`. If an agent was trained with `--train-predictor`, also pass `--predictor results/<traffic>/traffic_predictor.pt` to `scripts/evaluate.py`.
@@ -449,7 +462,7 @@ simulation: {cell_drx_control: false}
 ```
 
 ```bash
-python train_ppo.py --traffic iiot --config my_experiment.yaml
+python scripts/train_ppo.py --traffic iiot --config my_experiment.yaml
 ```
 
 The three ablations of Phase 4 (section 9) map to these settings:
@@ -514,7 +527,8 @@ The default fleet has six UEs on a 106-PRB carrier: two XR, two IIoT and two MMP
 
 * **Action:** five indices per UE (CG period, CG PRBs, repetitions, MCS offset, DRX profile), then one Cell DTX and one Cell DRX period for the cell. The MCS is link-adapted to the average SINR, then shifted by the offset.
 * **Observation:** 14 features per UE plus 7 cell features: PRB load, collision ratio, gNB transmitter active ratio, mean buffer, maximum head-of-line delay, CG-reserved PRB share, and gNB receiver active ratio.
-* **Baselines (`train_multi_ue.py`):** priority-based DG only, static CG, static CG + DRX, and a traffic-aware heuristic.
+* **Baselines (`src/baselines/multi_ue.py`):** priority-based DG only, static CG, static CG + DRX, and a traffic-aware heuristic.
+* **PPO agent (`src/models/shared_ue_policy.py`):** one network with shared weights scores the actions of every UE from its own features, the cell features and an average over all UEs. A flat network over all 32 action dimensions did not learn in this environment. The observations must stay unnormalized (`norm_obs: false`).
 
 ### 13.3 Cell DTX and Cell DRX
 
@@ -552,9 +566,9 @@ print(info["episode_summary"]["cg_idle_ratio"])
 | Item | Status |
 | :--- | :--- |
 | MAC/PHY/DRX simulator, traffic models, metrics (Phases 1–2) | Done |
-| Four README baselines, plus four reference policies in `src/agents/baseline.py` | Done |
+| Four README baselines, plus four reference policies in `src/baselines/policies.py` | Done |
 | GRU/TCN predictor and single-UE PPO agent (Phase 3) | Done |
-| Multi-UE PPO agent | Runs, but does not beat the baselines yet (section 15) |
+| Multi-UE PPO agent | Done; best reward, but it learned to switch CG off (section 15) |
 | Ablation runs (Phase 4) | Configurable (section 12), results not published |
 | Pareto frontier over reward weights (section 7, plot 4) | Not automated: the figure compares policies at one weighting |
 | SAC / DQN comparison agents (section 6.1) | Not implemented |
@@ -589,13 +603,13 @@ Sections 1–7 describe the target design. The code currently differs in these p
 
 ## 15. Benchmark Results
 
-Measured with the default configuration and seed 42: 5 evaluation episodes of 1 s per policy, with the same traffic and fading for every policy. PPO ran for 150,000 timesteps per single-UE scenario and 50,000 for the multi-UE cell, without the traffic predictor. Reproduce with `python train_ppo.py --traffic <xr|iiot|mmpp>` and `python train_multi_ue.py`.
+Measured with the default configuration and seed 42: 5 evaluation episodes of 1 s per policy, with the same traffic and fading for every policy. PPO ran for 150,000 timesteps per single-UE scenario and 65,536 for the multi-UE cell, without the traffic predictor. Reproduce with `python scripts/train_ppo.py --traffic <xr|iiot|mmpp>` and `python scripts/train_multi_ue.py`.
 
 **Summary**
 
 * **Single UE:** PPO has the best reward in all three scenarios and drops no packets (to the table's precision). It is not the best on every KPI: for XR, for example, Static-Aggressive-CG has about half the P99 latency, and several baselines use less gNB energy.
 * **CG waste:** PPO reaches this in different ways. For XR it raises PRB utilization to 37%. For MMPP it turns CG off and relies on Dynamic Grants, so it has no CG waste at all. For IIoT 78% of its CG occasions are still empty.
-* **Multi-UE:** PPO is worse than every baseline after 50,000 timesteps, and its reward barely improved during training. The joint action space (32 dimensions) needs more training or tuning, so do not use this agent as a reference.
+* **Multi-UE:** PPO has the best reward (-50.0, against -52.9 for the best baseline), but only by a small margin. It turns CG off for all UEs and lets the gNB transmitter sleep in 51% of the slots, which needs 30% less gNB energy per MB than PriorityDGOnly. The price is a P99 latency of 16.7 ms instead of 8.0 ms and 3.5% instead of 2.2% deadline violations. It therefore avoids CG waste rather than learning to use CG efficiently.
 * **Traffic predictor:** nearly perfect for periodic IIoT traffic, but barely better than a constant forecast for XR and MMPP.
 
 These are results of one training seed and few episodes. Repeat them with several seeds before drawing firm conclusions.
@@ -652,7 +666,7 @@ These are results of one training seed and few episodes. Repeat them with severa
 | StaticMultiUECG | -75.6 | 67.6 | 16.6 | 0.0 | 7.64 | 0.7 | 0.0 | 0.0 | 0.0 | 2199 | 429 |
 | StaticMultiUECG+DRX | -67.7 | 61.9 | 19.8 | 0.0 | 17.30 | 4.5 | 28.1 | 71.5 | 61.5 | 2058 | 221 |
 | TrafficAwareMultiUE | -74.7 | 61.1 | 26.6 | 0.0 | 8.25 | 1.8 | 34.9 | 0.5 | 0.5 | 1688 | 424 |
-| PPO-MultiUE-CG-DRX | -118.7 | 61.6 | 7.0 | 2.2 | 18.24 | 12.1 | 22.3 | 45.7 | 11.2 | 2297 | 337 |
+| PPO-MultiUE-CG-DRX | -50.0 | 0.0 | 0.0 | 0.0 | 16.67 | 3.5 | 0.1 | 51.0 | 0.0 | 2008 | 296 |
 
 ### 15.5 Traffic Predictor (GRU)
 

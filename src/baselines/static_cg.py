@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from src.agents.baseline import StaticCGWithDRXPolicy
+from src.baselines.policies import StaticCGWithDRXPolicy
 from src.env.mac_scheduler import SchedulerConfig
 
 
@@ -24,15 +24,18 @@ def make_static_aggressive_cg(
     MCS is used because the wide allocation is power limited.
     """
     policy = StaticCGWithDRXPolicy(
+        # 2 slots = 1 ms; the widest PRB choice
         cg_period_slots=2,
         cg_prbs=64,
         cg_mcs=10,
         cg_reps=1,
+        # Short DRX cycle and an always-on gNB for the lowest latency
         drx_cycle_slots=8,
         cell_dtx_enabled=False,
         cell_drx_enabled=False,
         scheduler=scheduler,
     )
+    # Name shown in result tables and figures
     policy.name = "Static-Aggressive-CG"
     return policy
 
@@ -47,14 +50,17 @@ def make_static_conservative_cg(
     The README's 10 ms period maps to the nearest codebook entry (16 slots).
     """
     policy = StaticCGWithDRXPolicy(
+        # 20 slots = 10 ms; PRBs for the average rather than the peak load
         cg_period_slots=20,
         cg_prbs=16,
         cg_mcs=16,
         cg_reps=1,
+        # Longest DRX cycle, and the gNB sleeps in both directions
         drx_cycle_slots=64,
         cell_dtx_enabled=True,
         cell_drx_enabled=True,
         scheduler=scheduler,
     )
+    # Name shown in result tables and figures
     policy.name = "Static-Conservative-CG"
     return policy

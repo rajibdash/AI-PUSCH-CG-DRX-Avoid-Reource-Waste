@@ -38,6 +38,7 @@ from src.env.phy_channel import ChannelConfig, PowerModelConfig, UplinkChannel
 from src.env.traffic_models import BaseTrafficGenerator, build_traffic_generator
 from src.utils.metrics import EpisodeMetricsTracker
 
+# SINR range mapped to [0, 1] in observations: -5 dB to -5 + 35 = 30 dB.
 SINR_OBS_MIN_DB = -5.0
 SINR_OBS_RANGE_DB = 35.0
 OBS_DIM = 15
@@ -47,7 +48,9 @@ OBS_DIM = 15
 class RewardWeights:
     """Multi-objective reward weights."""
 
+    # Benefit
     w_throughput: float = 1.0
+    # Costs: QoS, energy, CG waste and signaling
     w_latency: float = 1.5
     w_drop: float = 5.0
     w_ue_energy: float = 0.8
@@ -90,6 +93,7 @@ class UeTelemetry:
         """Keep `arrival_window_slots` slots of arrivals and smooth SINR with `sinr_ema_alpha`."""
         self.window = max(2, arrival_window_slots)
         self.alpha = sinr_ema_alpha
+        # A bounded deque drops the oldest slot automatically.
         self._bytes: Deque[float] = deque(maxlen=self.window)
         self.sinr_db = 0.0
         self.sinr_avg_db = 0.0
@@ -110,6 +114,7 @@ class UeTelemetry:
         """Update the arrival history and SINR average with one slot."""
         self._bytes.append(float(arrived_bytes))
         self.sinr_db = float(sinr_db)
+        # Start the average at the first sample instead of ramping up from 0 dB.
         if self._sinr_initialized:
             self.sinr_avg_db += self.alpha * (self.sinr_db - self.sinr_avg_db)
         else:
@@ -118,6 +123,7 @@ class UeTelemetry:
 
     def record_window(self, tb_transmissions: float, harq_nacks: float, arrived_bytes: float) -> None:
         """Update the NACK-rate and arrival-volume averages with one decision window."""
+        # Without transmissions there is no new HARQ feedback, so keep the old rate.
         if tb_transmissions > 0:
             self.nack_rate += 0.3 * (harq_nacks / tb_transmissions - self.nack_rate)
         self.arrival_ema += 0.3 * (arrived_bytes - self.arrival_ema)
@@ -138,15 +144,18 @@ class UeTelemetry:
     def burstiness(self) -> float:
         """Squared coefficient of variation of inter-arrival times, mapped to [0, 1)."""
         idx = [i for i, b in enumerate(self._bytes) if b > 0]
+        # A variance needs at least two gaps, i.e. three arrivals.
         if len(idx) < 3:
             return 0.0
         gaps = np.diff(idx).astype(np.float64)
         cv2 = float(np.var(gaps) / max(1e-9, np.mean(gaps) ** 2))
+        # Periodic traffic gives 0, a Poisson process about 0.5, bursty traffic approaches 1.
         return cv2 / (1.0 + cv2)
 
     def heuristic_forecast(self, horizon_slots: int) -> Tuple[float, float, float]:
         """History-based stand-in for the neural forecaster: (p_next, p_horizon, bytes)."""
         p_slot = self.arrival_prob_per_slot
+        # Probability of at least one arrival, assuming independent slots.
         p_horizon = 1.0 - (1.0 - p_slot) ** horizon_slots
         mean_bytes = self.window_bytes / max(1, len(self._bytes))
         return p_slot, p_horizon, mean_bytes * horizon_slots
@@ -157,6 +166,7 @@ def sinr_to_obs(sinr_db: float) -> float:
     return float(np.clip((sinr_db - SINR_OBS_MIN_DB) / SINR_OBS_RANGE_DB, 0.0, 1.0))
 
 
+# The gNB energy exists only per cell, the other counters also per UE.
 _CELL_KEYS = COUNTER_KEYS + ("gnb_energy_mj",)
 
 
@@ -209,12 +219,14 @@ class CellSimulator:
         self.power = power
         self.num_ues = len(traffic_specs)
         self.rng = np.random.default_rng()
+        # One MAC entity schedules all UEs on the shared carrier.
         self.mac = NRMacScheduler(
             num_ues=self.num_ues,
             config=scheduler,
             power=power,
             priority_weights=priority_weights,
         )
+        # Every UE has its own traffic source and fading channel.
         self.traffic: List[BaseTrafficGenerator] = [
             build_traffic_generator(
                 profile=profile,
@@ -224,6 +236,7 @@ class CellSimulator:
             for profile, params in traffic_specs
         ]
         self.channels = [UplinkChannel(cfg, self.rng) for cfg in channel_configs]
+        # KPIs for the whole cell and separately for each UE.
         self.tracker = EpisodeMetricsTracker(slot_duration_ms=scheduler.slot_duration_ms)
         self.ue_trackers = [
             EpisodeMetricsTracker(slot_duration_ms=scheduler.slot_duration_ms)
@@ -231,6 +244,7 @@ class CellSimulator:
         ]
         self.telemetry = [UeTelemetry(arrival_window_slots) for _ in range(self.num_ues)]
         self.slot = 0
+        # Per-slot trace for the Gantt figure; off by default to save time and memory.
         self.record_trace = False
         self.trace: List[Dict[str, Any]] = []
 
@@ -242,10 +256,12 @@ class CellSimulator:
         self.mac.reset()
         self.tracker.reset()
         for i in range(self.num_ues):
+            # Draw one seed per source so that UEs of the same type are not synchronized.
             self.traffic[i].reset(seed=int(self.rng.integers(0, 2**31 - 1)))
             self.channels[i].reset(self.rng)
             self.ue_trackers[i].reset()
             self.telemetry[i].reset()
+            # Gives the first observation a valid SINR before any slot is simulated.
             self.telemetry[i].record_slot(0.0, self.channels[i].sinr_db())
 
     def pdb_slots(self, ue_id: int) -> float:
@@ -254,6 +270,7 @@ class CellSimulator:
 
     def run_window(self, num_slots: int) -> WindowResult:
         """Simulate `num_slots` slots under the current MAC configuration."""
+        # Totals of this window, for the cell and for each UE.
         cell = _new_window_totals(_CELL_KEYS)
         per_ue = [_new_window_totals(COUNTER_KEYS) for _ in range(self.num_ues)]
         arrived = [[0.0] * num_slots for _ in range(self.num_ues)]
@@ -262,6 +279,7 @@ class CellSimulator:
 
         for k in range(num_slots):
             slot = self.slot
+            # 1. New packets arrive and the channels fade.
             for i in range(self.num_ues):
                 packets = self.traffic[i].step(slot)
                 arrived[i][k] = float(sum(p.size_bytes for p in packets))
@@ -269,18 +287,21 @@ class CellSimulator:
                     self.mac.enqueue_packets(i, packets)
                 self.channels[i].step()
 
+            # 2. The MAC schedules one slot for all UEs.
             stats = self.mac.step_slot(slot, rng=self.rng, channels=self.channels)
             self.tracker.update(stats)
             _accumulate(cell, stats, _CELL_KEYS)
             tx_active_slots += int(stats["cell_tx_active"])
             rx_active_slots += int(stats["cell_rx_active"])
             for i in range(self.num_ues):
+                # 3. Update the KPIs, window totals and telemetry of each UE.
                 ue_stats = stats["per_ue"][i]
                 self.ue_trackers[i].update(ue_stats)
                 _accumulate(per_ue[i], ue_stats, COUNTER_KEYS)
                 buffered[i][k] = float(self.mac.ues[i].buffer_bytes)
                 self.telemetry[i].record_slot(arrived[i][k], self.channels[i].sinr_db())
 
+            # 4. Keep the slot for the Gantt figure if requested.
             if self.record_trace:
                 self.trace.append(
                     {
@@ -301,6 +322,7 @@ class CellSimulator:
                 per_ue[i]["harq_nacks"],
                 per_ue[i]["arrived_bytes"],
             )
+        # The slot index keeps running, so the next window continues where this one ended.
         return WindowResult(
             num_slots, cell, per_ue, arrived, buffered, tx_active_slots, rx_active_slots
         )
@@ -352,9 +374,11 @@ class NRPuschCgDrxEnv(gym.Env):
         self.cfg = config or EnvConfig()
         self.render_mode = render_mode
         self._initial_seed = seed
+        # Copy first, so that overrides never change the shared configuration object.
         traffic_params = dict(self.cfg.traffic_params)
         traffic_params.update(traffic_overrides or {})
 
+        # The single-UE environment is a cell simulator with exactly one UE.
         self.sim = CellSimulator(
             scheduler=self.cfg.scheduler,
             power=self.cfg.power,
@@ -365,6 +389,7 @@ class NRPuschCgDrxEnv(gym.Env):
         self.mac = self.sim.mac
         self.tracker = self.sim.tracker
 
+        # One categorical choice per codebook; the last two switch Cell DTX and Cell DRX.
         sched = self.cfg.scheduler
         self.action_space = spaces.MultiDiscrete(
             [
@@ -378,6 +403,7 @@ class NRPuschCgDrxEnv(gym.Env):
             ]
         )
         self.observation_space = spaces.Box(low=0.0, high=1.0, shape=(OBS_DIM,), dtype=np.float32)
+        # Statistics of the previous decision window; None until the first step.
         self._last_window: Optional[WindowResult] = None
         self._last_action: Optional[np.ndarray] = None
 
@@ -393,10 +419,13 @@ class NRPuschCgDrxEnv(gym.Env):
         options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Start a new episode and return the initial observation."""
+        # Use the constructor seed once. Later resets continue the random stream, so training
+        # episodes differ from each other.
         if seed is None and self._initial_seed is not None:
             seed = self._initial_seed
         self._initial_seed = None
         super().reset(seed=seed)
+        # Derive the simulator seed from the environment generator for full reproducibility.
         self.sim.reset(seed=int(self.np_random.integers(0, 2**31 - 1)))
         self._last_window = None
         self._last_action = None
@@ -412,6 +441,7 @@ class NRPuschCgDrxEnv(gym.Env):
             "cg_mcs": int(sched.cg_mcs_choices[act[2]]),
             "cg_repetitions": int(sched.cg_rep_choices[act[3]]),
             "drx_cycle_slots": int(sched.drx_cycle_choices[act[4]]),
+            # The ablation switches override the choice of the agent.
             "cell_dtx": bool(act[5]) and self.cfg.cell_dtx_control,
             "cell_drx": bool(act[6]) and self.cfg.cell_drx_control,
         }
@@ -419,6 +449,7 @@ class NRPuschCgDrxEnv(gym.Env):
     def _apply_action(self, action: np.ndarray) -> None:
         """Configure CG, UE C-DRX, Cell DTX and Cell DRX for the next decision window."""
         params = self.decode_action(action)
+        # A period of 0 deactivates CG; the UE then relies on Dynamic Grants.
         if params["cg_period_slots"] > 0:
             mac_action: Dict[str, Any] = {
                 "cg_active": True,
@@ -453,15 +484,18 @@ class NRPuschCgDrxEnv(gym.Env):
         self._apply_action(act)
         self._last_action = act.copy()
 
+        # The configuration stays fixed while the MAC simulates all slots of the window.
         window = self.sim.run_window(self.cfg.decision_interval_slots)
         self._last_window = window
         reward, terms = self._compute_reward(window)
 
+        # Scheduling has no natural end, so an episode is truncated, never terminated.
         terminated = False
         truncated = self.sim.slot >= self.cfg.episode_slots
         info: Dict[str, Any] = {
             "arrived_bytes": float(window.cell["arrived_bytes"]),
             "buffer_bytes": float(self.mac.ues[0].buffer_bytes),
+            # Per-slot values feed the neural forecaster in ForecasterAugmentedEnv.
             "slot_arrived_bytes": window.slot_arrived_bytes[0],
             "slot_buffer_bytes": window.slot_buffer_bytes[0],
             "reward_terms": terms,
@@ -481,12 +515,14 @@ class NRPuschCgDrxEnv(gym.Env):
         delays = rec["completed_packet_delays_slots"]
         mean_delay = float(np.mean(delays)) if delays else 0.0
         hol_delay = float(self.mac.ues[0].head_of_line_delay_slots)
+        # Packets that left the queue in this window, delivered or dropped.
         finished = rec["completed_packets"] + rec["dropped_packets"]
         wasted_prbs = (
             rec["cg_prbs_wasted_idle"]
             + rec["cg_prbs_wasted_partial"]
             + rec["cg_prbs_wasted_rep"]
         )
+        # Each cost is scaled to about [0, 1] so that the weights are comparable.
         terms = {
             "throughput": rec["delivered_bytes"] / cfg.throughput_norm_bytes,
             # Head-of-line delay exposes a stalled queue even if nothing was delivered.
@@ -500,6 +536,7 @@ class NRPuschCgDrxEnv(gym.Env):
             "prb_waste": wasted_prbs / (slots * cfg.scheduler.total_prbs),
             "signaling": rec["pdcch_dci_count"] / slots,
         }
+        # Throughput is rewarded; every other term is a cost.
         reward = (
             w.w_throughput * terms["throughput"]
             - w.w_latency * terms["latency"]
@@ -519,6 +556,7 @@ class NRPuschCgDrxEnv(gym.Env):
         tel = self.sim.telemetry[0]
         window = self._last_window
 
+        # Ratios of the last window stay 0 when their denominator is 0 or no window exists yet.
         cg_idle = prb_waste = ue_active = gnb_tx_active = gnb_rx_active = 0.0
         if window is not None:
             rec = window.cell
@@ -532,6 +570,7 @@ class NRPuschCgDrxEnv(gym.Env):
             gnb_tx_active = window.cell_tx_active_slots / window.slots
             gnb_rx_active = window.cell_rx_active_slots / window.slots
 
+        # History-based forecast; ForecasterAugmentedEnv replaces it with the neural one.
         p_next, p_horizon, exp_bytes = tel.heuristic_forecast(cfg.decision_interval_slots)
         obs = np.array(
             [
@@ -553,12 +592,14 @@ class NRPuschCgDrxEnv(gym.Env):
             ],
             dtype=np.float32,
         )
+        # Overloaded queues can exceed their scale; clip to the declared observation space.
         return np.clip(obs, 0.0, 1.0)
 
     def render(self) -> Optional[str]:
         """Return a one-line text summary of the MAC state in "ansi" mode."""
         if self.render_mode != "ansi":
             return None
+        # Read-only snapshot: rendering does not change the simulation.
         state = self.mac.get_state_summary(self.sim.slot)
         return (
             f"slot={self.sim.slot} buffer={state['buffer_bytes']:.0f}B "
@@ -594,6 +635,7 @@ class ForecasterAugmentedEnv(gym.Wrapper):
     def step(self, action: np.ndarray) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         """Step the environment and feed every simulated slot to the forecaster."""
         obs, reward, terminated, truncated, info = self.env.step(action)
+        # One step covers many slots, but the forecaster was trained on single slots.
         for arrived, buffered in zip(info["slot_arrived_bytes"], info["slot_buffer_bytes"]):
             self.forecaster.observe_slot(arrived_bytes=arrived, buffer_bytes=buffered)
         return self._augment_obs(obs), reward, terminated, truncated, info
@@ -601,8 +643,20 @@ class ForecasterAugmentedEnv(gym.Wrapper):
     def _augment_obs(self, obs: np.ndarray) -> np.ndarray:
         """Return a copy of `obs` with features 11..13 replaced by forecasts."""
         pred = self.forecaster.predict_next()
+        # Copy, so that the wrapped environment keeps its original observation.
         out = obs.copy()
         out[11] = float(np.clip(pred["next_slot_prob"], 0.0, 1.0))
         out[12] = float(np.clip(pred["horizon_peak_prob"], 0.0, 1.0))
         out[13] = float(np.clip(pred["expected_horizon_bytes"] / self._bytes_norm, 0.0, 1.0))
         return out
+
+
+def make_env(
+    env_cfg: EnvConfig,
+    forecaster: Optional[Any] = None,
+    seed: Optional[int] = None,
+) -> gym.Env:
+    """Create the environment; each one gets its own forecaster history."""
+    # spawn() shares the trained weights but not the arrival history.
+    env = NRPuschCgDrxEnv(env_cfg, seed=seed)
+    return env if forecaster is None else ForecasterAugmentedEnv(env, forecaster.spawn())

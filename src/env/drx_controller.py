@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+# UE power states without transmission; the scheduler adds "TX" for PUSCH slots.
 ACTIVE = "ACTIVE"
 LIGHT_SLEEP = "LIGHT_SLEEP"
 DEEP_SLEEP = "DEEP_SLEEP"
@@ -57,6 +58,7 @@ class UeDrxController:
     def __init__(self, config: DRXConfig | None = None) -> None:
         """Start awake with all timers stopped."""
         self.config = config or DRXConfig()
+        # Remaining slots of each timer; 0 means stopped.
         self.on_duration_timer = 0
         self.inactivity_timer = 0
         self.rtt_timer_ul = 0
@@ -87,16 +89,19 @@ class UeDrxController:
         retransmission timer runs, or while a Scheduling Request is pending.
         """
         cfg = self.config
+        # Without DRX the UE monitors PDCCH in every slot.
         if not cfg.enabled:
             self.is_awake = True
             self.sleep_state = ACTIVE
             self._advance_timers()
             return self.sleep_state
 
+        # Position within the DRX cycle; phase 0 starts a new on-duration.
         phase = (slot - cfg.drx_start_offset) % cfg.drx_cycle_slots
         if phase == 0:
             self.on_duration_timer = min(cfg.on_duration_slots, cfg.drx_cycle_slots)
 
+        # Any one of these conditions keeps the UE in Active Time.
         self.is_awake = (
             self.on_duration_timer > 0
             or self.inactivity_timer > 0
@@ -105,6 +110,7 @@ class UeDrxController:
         )
         if self.is_awake:
             self.sleep_state = ACTIVE
+        # Sleep lightly if the UE must wake again soon, because deep sleep costs wake-up energy.
         elif (
             self.rtt_timer_ul > 0
             or (cfg.drx_cycle_slots - phase) <= cfg.light_sleep_guard_slots
@@ -122,6 +128,7 @@ class UeDrxController:
             self.on_duration_timer -= 1
         if self.inactivity_timer > 0:
             self.inactivity_timer -= 1
+        # The RTT timer runs first, then the retransmission timer; never both.
         if self.retx_timer_ul > 0:
             self.retx_timer_ul -= 1
         elif self.rtt_timer_ul > 0:
@@ -136,6 +143,7 @@ class UeDrxController:
 
     def on_ul_transmission(self) -> None:
         """A PUSCH transmission starts drx-HARQ-RTT-TimerUL and stops the retx timer."""
+        # During the HARQ round trip no retransmission grant can arrive, so the UE may sleep.
         if self.config.enabled and self.config.rtt_timer_ul_max > 0:
             self.rtt_timer_ul = self.config.rtt_timer_ul_max
             self.retx_timer_ul = 0
@@ -157,7 +165,9 @@ class CellPatternController:
         cfg = self.config
         if not cfg.enabled or cfg.cycle_slots <= 0:
             return True
+        # Position within the pattern; the active window is at the start of each cycle.
         phase = (slot - cfg.offset_slots) % cfg.cycle_slots
+        # At least one active slot per cycle, so the cell never becomes unreachable.
         return phase < max(1, min(cfg.on_slots, cfg.cycle_slots))
 
     def slots_until_active(self, slot: int) -> int:
@@ -165,5 +175,6 @@ class CellPatternController:
         cfg = self.config
         if self.is_active(slot):
             return 0
+        # Asleep: the next active slot is the start of the following cycle.
         phase = (slot - cfg.offset_slots) % cfg.cycle_slots
         return cfg.cycle_slots - phase

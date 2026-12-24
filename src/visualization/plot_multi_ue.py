@@ -11,7 +11,7 @@ generates publication-ready figures comparing policies across:
   4. Per-UE CG Utilization & C-DRX Sleep Comparison Heatmap/Grouped View
 
 Usage:
-    python -m src.utils.plot_multi_ue \
+    python -m src.visualization.plot_multi_ue \
         --input results/multi_ue/multi_ue_benchmark_results.json \
         --output-dir results/multi_ue/figures
 
@@ -47,6 +47,7 @@ plt.rcParams.update({
     "figure.dpi": 150,
 })
 
+# Keys are the policy names written by scripts/train_multi_ue.py.
 POLICY_DISPLAY_NAMES = {
     "PriorityDGOnly": "Priority DG-Only",
     "StaticMultiUECG": "Static Multi-UE CG",
@@ -55,6 +56,7 @@ POLICY_DISPLAY_NAMES = {
     "PPO-MultiUE-CG-DRX": "Multi-UE PPO (AI)",
 }
 
+# One fixed color per policy in all figures
 POLICY_COLORS = {
     "PriorityDGOnly": "#6c757d",
     "StaticMultiUECG": "#d9534f",
@@ -69,7 +71,7 @@ def load_results(path: Path) -> Dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(
             f"Multi-UE benchmark file not found at {path}. "
-            "Run `python train_multi_ue.py` first."
+            "Run `python scripts/train_multi_ue.py` first."
         )
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
@@ -98,6 +100,7 @@ def plot_cell_cg_waste_and_collisions(
     labels = [_label(p) for p in policies]
     x = np.arange(len(policies))
 
+    # Shares of all reserved CG PRBs; the four parts add up to 100%.
     shares = [cg_prb_shares(results[p]) for p in policies]
     useful, idle_w, pad_w, rep_w = (
         np.array([s[key] * 100.0 for s in shares])
@@ -123,6 +126,7 @@ def plot_cell_cg_waste_and_collisions(
         color="#9467bd",
     )
 
+    # Label only segments that are high enough for the text.
     for i in range(len(policies)):
         if useful[i] >= 8.0:
             ax1.text(
@@ -162,6 +166,7 @@ def plot_cell_cg_waste_and_collisions(
 
     ax2.set_title("CG Occasion Waste & Shared-Carrier Contention")
     ax2.set_ylabel("Rate (%)")
+    # Leave room for the labels, and avoid an empty axis if all rates are 0.
     max_y = max(10.0, float(np.max(np.concatenate([cg_idle_ratio, collision_rate]))) * 1.18)
     ax2.set_ylim(0, min(108.0, max_y))
     ax2.set_xticks(x)
@@ -194,9 +199,11 @@ def plot_per_class_qos_latency(
 
     n_classes = len(classes)
     fig, axes = plt.subplots(1, n_classes, figsize=(4.6 * n_classes, 4.8), sharey=False)
+    # subplots() returns a bare axis instead of an array for one panel.
     if n_classes == 1:
         axes = [axes]
 
+    # Default packet delay budgets of the traffic models
     delay_budgets_ms = {
         "XR": 10.0,
         "IIOT": 5.0,
@@ -207,6 +214,7 @@ def plot_per_class_qos_latency(
     labels = [_label(p) for p in policies]
 
     for ax, t_class in zip(axes, classes):
+        # Average the percentiles over all UEs of this traffic class.
         p95_vals = []
         p99_vals = []
         for p in policies:
@@ -236,6 +244,7 @@ def plot_per_class_qos_latency(
                 fontsize=8,
             )
 
+        # Reference line: latency above it violates the delay budget.
         if t_class in delay_budgets_ms:
             budget = delay_budgets_ms[t_class]
             ax.axhline(
@@ -274,12 +283,14 @@ def plot_energy_latency_pareto(
 
     for idx, p in enumerate(policies):
         cell = results[p]
+        # Convert to the plotted units: ms, J and percent.
         p99 = float(cell["latency_p99_ms"])
         ue_energy_j = float(cell["ue_energy_mj"]) / 1000.0
         ue_sleep = float(cell["ue_sleep_ratio"]) * 100.0
         gnb_dtx = float(cell["gnb_cell_dtx_sleep_ratio"]) * 100.0
         gnb_drx = float(cell["gnb_cell_drx_sleep_ratio"]) * 100.0
 
+        # Larger markers mean more UE sleep.
         marker_size = 140.0 + ue_sleep * 4.5
         c = _color(p, idx)
 
@@ -300,6 +311,7 @@ def plot_energy_latency_pareto(
             textcoords="offset points",
             xytext=(8, 6),
             fontsize=8.5,
+            # Highlight the AI policy.
             fontweight="bold" if p == "PPO-MultiUE-CG-DRX" else "normal",
         )
 
@@ -341,6 +353,7 @@ def plot_per_ue_heatmap(
     ]
     policy_labels = [_label(p) for p in policies]
 
+    # Rows are UEs, columns are policies.
     sleep_matrix = np.zeros((n_ues, len(policies)))
     util_matrix = np.zeros((n_ues, len(policies)))
 
@@ -352,6 +365,7 @@ def plot_per_ue_heatmap(
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 4.8))
 
+    # Left: how much each UE sleeps
     im1 = ax1.imshow(sleep_matrix, cmap="YlGnBu", aspect="auto", vmin=0, vmax=100)
     ax1.set_title("Per-UE C-DRX Sleep Ratio (%)")
     ax1.set_xticks(np.arange(len(policies)))
@@ -367,11 +381,13 @@ def plot_per_ue_heatmap(
                 f"{val:.0f}%",
                 ha="center",
                 va="center",
+                # White text on dark cells for readability
                 color="white" if val > 55 else "black",
                 fontsize=8.5,
             )
     fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.04)
 
+    # Right: how well each UE uses its CG (0% also if it has none)
     im2 = ax2.imshow(util_matrix, cmap="YlOrRd", aspect="auto", vmin=0, vmax=100)
     ax2.set_title("Per-UE CG PRB Utilization Efficiency (%)")
     ax2.set_xticks(np.arange(len(policies)))
@@ -404,6 +420,7 @@ def generate_all_multi_ue_figures(input_path: Path, output_dir: Path) -> List[Pa
     output_dir.mkdir(parents=True, exist_ok=True)
     results = load_results(input_path)
 
+    # Every function writes one PNG and returns its path.
     saved = [
         plot_cell_cg_waste_and_collisions(results, output_dir),
         plot_per_class_qos_latency(results, output_dir),
@@ -432,6 +449,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Render the figures and list the files.
     saved_paths = generate_all_multi_ue_figures(
         input_path=Path(args.input),
         output_dir=Path(args.output_dir),

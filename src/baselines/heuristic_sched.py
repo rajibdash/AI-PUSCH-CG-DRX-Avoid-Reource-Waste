@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
-from src.agents.baseline import BaseSchedulerPolicy
+from src.baselines.policies import BaseSchedulerPolicy
 from src.env.mac_scheduler import SchedulerConfig
 
 
@@ -42,12 +42,15 @@ class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
         so single 128-byte IIoT packets never activate CG.
         """
         super().__init__(name="Queue-Threshold", scheduler=scheduler)
+        # Rule parameters
         self.queue_threshold = queue_threshold
         self.ema_alpha = ema_alpha
         self.hold_steps = hold_steps
+        # CG configuration while active
         self.cg_period_slots = cg_period_slots
         self.cg_prbs = cg_prbs
         self.cg_mcs = cg_mcs
+        # State carried from one decision to the next
         self._arrival_ema = 0.0
         self._hold = 0
 
@@ -61,6 +64,7 @@ class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
         """Update the arrival EMA, then choose the CG activation and DRX cycle."""
         obs = np.asarray(observation, dtype=np.float32)
+        # Features 0 and 2 of NRPuschCgDrxEnv: buffer occupancy and recent arrival rate
         queue = float(obs[0])
         arrival = float(obs[2])
         self._arrival_ema += self.ema_alpha * (arrival - self._arrival_ema)
@@ -81,6 +85,7 @@ class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
             drx_cycle = 32
         else:
             drx_cycle = 64
+        # One repetition; Cell DTX and Cell DRX always follow the UE DRX cycle.
         action = self._action(
             cg_period, self.cg_prbs, self.cg_mcs, 1, drx_cycle, True, True
         )

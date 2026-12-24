@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from src.agents.baseline import DynamicGrantOnlyPolicy
+from src.baselines.policies import DynamicGrantOnlyPolicy
 from src.env.mac_scheduler import SchedulerConfig
 
 
@@ -23,5 +23,6 @@ def make_dg_only_baseline(scheduler: Optional[SchedulerConfig] = None) -> Dynami
     policy = DynamicGrantOnlyPolicy(
         drx_cycle_slots=32, cell_dtx_enabled=False, cell_drx_enabled=False, scheduler=scheduler
     )
+    # Distinguishes it from the "DG-Only" reference policy, which uses Cell DTX/DRX.
     policy.name = "DG-Only+C-DRX"
     return policy

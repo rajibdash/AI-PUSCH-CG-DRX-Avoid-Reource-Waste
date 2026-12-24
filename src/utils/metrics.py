@@ -81,6 +81,7 @@ def cg_prb_shares(summary: Dict[str, float]) -> Dict[str, float]:
     these can be stacked on top of the useful share. All zero without CG PRBs.
     """
     allocated = summary.get("total_cg_prbs_allocated", 0.0)
+    # Share name -> KPI that holds its absolute number of PRBs
     keys = {
         "useful": "cg_prbs_utilized",
         "idle": "cg_prbs_wasted_idle",
@@ -123,20 +124,24 @@ class EpisodeMetricsTracker:
     def update(self, slot_stats: Dict[str, Any]) -> None:
         """Ingest one slot dictionary (cell-level or per-UE) from NRMacScheduler.step_slot()."""
         self.total_slots += 1
+        # Per-UE statistics have no cell entries: count one UE and an active cell.
         self.ue_slots += int(slot_stats.get("num_ues", 1))
         self.cell_tx_active_slots += int(slot_stats.get("cell_tx_active", True))
         self.cell_rx_active_slots += int(slot_stats.get("cell_rx_active", True))
         totals = self.totals
         for key in _SUM_KEYS:
             totals[key] += slot_stats.get(key, 0)
+        # Keep every delay, because percentiles cannot be computed from sums.
         for d_slots in slot_stats["completed_packet_delays_slots"]:
             self.packet_delays_ms.append(d_slots * self.slot_duration_ms)
 
+    # Alias with a more descriptive name
     record_slot = update
 
     def compute_summary(self) -> Dict[str, float]:
         """Return all CG waste, latency, signaling, and energy KPIs."""
         t = self.totals
+        # Avoids divisions by zero, e.g. if nothing was delivered.
         eps = 1e-9
 
         # 1. CG occasion idle ratio and PRB utilization / waste
@@ -167,6 +172,7 @@ class EpisodeMetricsTracker:
         delivered_mb = t["delivered_bytes"] / 1e6
         ue_slots = max(1, self.ue_slots)
 
+        # max(1, ...) denominators return 0 instead of failing in empty episodes.
         return {
             "slots": float(self.total_slots),
             "cg_occasions_total": float(t["cg_occasions_total"]),
@@ -183,6 +189,7 @@ class EpisodeMetricsTracker:
             "cg_prbs_wasted_idle": float(t["cg_prbs_wasted_idle"]),
             "cg_prbs_wasted_partial": float(t["cg_prbs_wasted_partial"]),
             "cg_prbs_wasted_rep": float(t["cg_prbs_wasted_rep"]),
+            # Composition of the wasted PRBs (cg_prb_shares() relates to all CG PRBs)
             "waste_share_idle": float(t["cg_prbs_wasted_idle"] / max(eps, total_wasted_prbs)),
             "waste_share_partial": float(t["cg_prbs_wasted_partial"] / max(eps, total_wasted_prbs)),
             "waste_share_repetition": float(t["cg_prbs_wasted_rep"] / max(eps, total_wasted_prbs)),
@@ -216,6 +223,7 @@ class EpisodeMetricsTracker:
             "total_energy_mj_per_packet": float(
                 (t["ue_energy_mj"] + t["gnb_energy_mj"]) / max(1.0, t["completed_packets"])
             ),
+            # Sleep ratios: 1 - share of awake slots, per UE and per gNB direction
             "ue_sleep_ratio": float(1.0 - t["ue_awake_slots"] / ue_slots),
             "ue_tx_ratio": float(t["ue_tx_slots"] / ue_slots),
             "gnb_cell_dtx_sleep_ratio": float(
@@ -226,4 +234,5 @@ class EpisodeMetricsTracker:
             ),
         }
 
+    # Short alias used throughout the environments
     summary = compute_summary

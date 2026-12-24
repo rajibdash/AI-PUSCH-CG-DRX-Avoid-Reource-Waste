@@ -74,6 +74,7 @@ class SlotFeatureBuffer:
         self._buffer.clear()
         self._slots_since_arrival = 0
         zero_feat = np.zeros(5, dtype=np.float32)
+        # Start with a full window, so the model always sees its expected input length.
         for _ in range(self.history_len):
             self._buffer.append(zero_feat.copy())
 
@@ -84,6 +85,7 @@ class SlotFeatureBuffer:
         buffer_bytes: int,
     ) -> np.ndarray:
         """Push the latest slot observation and return updated (W, 5) window."""
+        # Track the time since the last arrival; it is 0 in an arrival slot.
         arrived_flag = 1.0 if arrived_bytes > 0 else 0.0
         if arrived_bytes > 0:
             self._slots_since_arrival = 0
@@ -92,10 +94,13 @@ class SlotFeatureBuffer:
 
         feat = np.array(
             [
+                # Log scale, because packet sizes span several orders of magnitude.
                 np.log1p(float(arrived_bytes)) / 10.0,
                 arrived_flag,
+                # Cap the open-ended features so that long lulls or queues stay in range.
                 min(self._slots_since_arrival / float(self.period_ref), 3.0),
                 min(float(buffer_bytes) / 100_000.0, 2.0),
+                # Phase within the reference period, which helps with periodic traffic.
                 np.sin(2.0 * np.pi * (slot_idx % self.period_ref) / float(self.period_ref)),
             ],
             dtype=np.float32,
@@ -129,9 +134,11 @@ class GRUTrafficPredictor(nn.Module):
             hidden_size=cfg.hidden_dim,
             num_layers=cfg.num_layers,
             batch_first=True,
+            # PyTorch applies GRU dropout between layers only and warns if there is just one.
             dropout=cfg.dropout if cfg.num_layers > 1 else 0.0,
         )
         self.norm = nn.LayerNorm(cfg.hidden_dim)
+        # Both heads read the same encoding and output one value per future slot.
         self.prob_head = nn.Sequential(
             nn.Linear(cfg.hidden_dim, cfg.hidden_dim),
             nn.GELU(),
@@ -152,8 +159,10 @@ class GRUTrafficPredictor(nn.Module):
             norm_log_bytes: Tensor of shape (B, H)
         """
         out, _ = self.gru(x)
+        # The last time step summarizes the whole history window.
         h_last = self.norm(out[:, -1, :])
         arrival_logits = self.prob_head(h_last)
+        # Softplus keeps the predicted size positive.
         norm_log_bytes = F.softplus(self.size_head(h_last))
         return arrival_logits, norm_log_bytes
 
@@ -170,6 +179,7 @@ class CausalConv1d(nn.Module):
     ):
         """Compute the left padding that keeps the output length unchanged."""
         super().__init__()
+        # A causal kernel looks back (kernel_size - 1) * dilation slots.
         self.pad = (kernel_size - 1) * dilation
         self.conv = nn.Conv1d(
             in_channels,
@@ -206,6 +216,7 @@ class TCNResidualBlock(nn.Module):
         self.norm2 = nn.BatchNorm1d(out_channels)
         self.drop2 = nn.Dropout(dropout)
 
+        # A 1x1 convolution matches the channel count so that input and output can be added.
         self.downsample = (
             nn.Conv1d(in_channels, out_channels, kernel_size=1)
             if in_channels != out_channels
@@ -233,6 +244,7 @@ class TCNTrafficPredictor(nn.Module):
         layers: List[nn.Module] = []
         in_ch = cfg.input_dim
         for i in range(cfg.num_layers):
+            # Doubling the dilation grows the receptive field exponentially with depth.
             dilation = 2 ** i
             layers.append(
                 TCNResidualBlock(
@@ -243,6 +255,7 @@ class TCNTrafficPredictor(nn.Module):
                     dropout=cfg.dropout,
                 )
             )
+            # Only the first block sees the raw feature dimension.
             in_ch = cfg.hidden_dim
 
         self.network = nn.Sequential(*layers)
@@ -260,6 +273,7 @@ class TCNTrafficPredictor(nn.Module):
         # Transpose to (B, F, W) for Conv1d
         z = x.transpose(1, 2)
         z = self.network(z)
+        # Causal: the last position has seen the whole window but no future slot.
         z_last = z[:, :, -1]
         arrival_logits = self.prob_head(z_last)
         norm_log_bytes = F.softplus(self.size_head(z_last))
@@ -293,6 +307,7 @@ class TrafficForecasterService:
         self.cfg = cfg or PredictorConfig()
         self.device = torch.device(device)
         self.model = build_predictor(self.cfg).to(self.device)
+        # AdamW decouples the weight decay from the adaptive gradient step.
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(),
             lr=self.cfg.learning_rate,
@@ -316,6 +331,7 @@ class TrafficForecasterService:
 
     def spawn(self) -> "TrafficForecasterService":
         """Return a service sharing this model but owning an independent slot history."""
+        # A shallow copy shares the model weights; reset_buffer() creates a separate history.
         clone = copy(self)
         clone.reset_buffer()
         return clone
@@ -333,6 +349,7 @@ class TrafficForecasterService:
         if buffer_bytes_trace is None:
             buffer_bytes_trace = np.zeros_like(arrived_bytes_trace)
 
+        # Use the online feature code, so that training and inference see the same features.
         buf = SlotFeatureBuffer(history_len=self.cfg.history_len, period_ref=period_ref)
         features_all = np.zeros((num_slots, self.cfg.input_dim), dtype=np.float32)
 
@@ -344,6 +361,7 @@ class TrafficForecasterService:
             )
             features_all[t] = win[-1]
 
+        # Slide a window over the trace: W past slots in, H future slots out.
         W = self.cfg.history_len
         H = self.cfg.horizon
         X_list, Y_prob_list, Y_size_list = [], [], []
@@ -390,6 +408,7 @@ class TrafficForecasterService:
                 y_prob_b = y_prob_b.to(self.device)
                 y_size_b = y_size_b.to(self.device)
 
+                # Forward pass: arrival logits and normalized log sizes
                 self.optimizer.zero_grad()
                 logits, pred_size = self.model(x_b)
 
@@ -401,8 +420,10 @@ class TrafficForecasterService:
                 else:
                     loss_size = size_loss_fn(pred_size, y_size_b)
 
+                # The arrival probability matters most, so the size loss gets half the weight.
                 loss = loss_prob + 0.5 * loss_size
                 loss.backward()
+                # Gradient clipping keeps the recurrent model stable.
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                 self.optimizer.step()
 
@@ -411,6 +432,7 @@ class TrafficForecasterService:
                 ep_size += float(loss_size.item())
                 batches += 1
 
+            # Average the losses over the batches of this epoch.
             denom = max(1, batches)
             history["total_loss"].append(ep_total / denom)
             history["prob_loss"].append(ep_prob / denom)
@@ -433,12 +455,15 @@ class TrafficForecasterService:
         """
         if window is None:
             window = self._history.get_window()
+        # Evaluation mode disables dropout and uses the stored batch statistics.
         self.model.eval()
         x = torch.tensor(window[None, :, :], dtype=torch.float32, device=self.device)
         logits, norm_log_bytes = self.model(x)
 
         probs = torch.sigmoid(logits).squeeze(0).cpu().numpy()
+        # Undo the log1p / 10 scaling of the training targets; the clip avoids an overflow.
         raw_bytes = np.expm1(np.clip(norm_log_bytes.squeeze(0).cpu().numpy() * 10.0, 0.0, 15.0))
+        # Expected volume = P(arrival) x size given an arrival.
         expected_bytes = probs * raw_bytes
 
         return {

@@ -1,32 +1,18 @@
 #!/usr/bin/env python3
 
 """
-Multi-UE Benchmark & PPO Training Runner for Joint CG & DTX/DRX Scheduling.
-
-Evaluates multi-UE reference policies (Priority DG-Only, Static Multi-UE CG,
-Static Multi-UE CG + C-DRX, and Traffic-Aware Multi-UE Heuristic) against a
-trained Stable-Baselines3 PPO agent on the shared-carrier MultiUENRPuschEnv.
+Rule-based reference policies for the shared-carrier multi-UE environment.
 
 Author: Rajib Dash
 """
 
 from __future__ import annotations
 
-import argparse
-import json
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 
 from src.env.multi_ue_env import MultiUENRPuschEnv
-from src.utils.config import apply_overrides, build_multi_ue_config, load_config
-from src.utils.evaluation import MULTI_UE_COLUMNS, evaluate_policy, format_table
-
-
-# =====================================================================
-# 1. Multi-UE Baseline Policies
-# =====================================================================
 
 
 class BaseMultiUEPolicy:
@@ -49,6 +35,7 @@ class BaseMultiUEPolicy:
         """Split flat observation into (per_ue_matrix [K, 14], cell_vec [7])."""
         k = self.num_ues
         d = self.per_ue_dim
+        # The per-UE features come first, UE by UE, followed by the cell features.
         ue_obs = obs[: k * d].reshape(k, d)
         cell_obs = obs[k * d :]
         return ue_obs, cell_obs
@@ -93,6 +80,8 @@ class PriorityDGOnlyMultiUEPolicy(BaseMultiUEPolicy):
         deterministic: bool = True,
     ) -> Tuple[np.ndarray, None]:
         """Return the fixed CG-disabled action."""
+        # Period 0 and PRB 0 disable CG; index 2 is an MCS offset of 0; DRX profile 0 is always
+        # on.
         actions = [(0, 0, 0, 2, 0) for _ in range(self.num_ues)]
         return self._encode_actions(actions, cell_dtx_idx=0, cell_drx_idx=0), None
 
@@ -115,6 +104,7 @@ class StaticMultiUECGPolicy(BaseMultiUEPolicy):
         # Pick largest choice <= fair_share (excluding 0)
         valid = [i for i, p in enumerate(prb_choices) if 0 < p <= fair_share]
         self.prb_idx = valid[-1] if valid else 1
+        # Index 2 is a 4-slot (2 ms) period in the default codebook.
         self.period_idx = min(2, len(self.cfg.scheduler.cg_period_choices) - 1)
 
     def predict(
@@ -143,6 +133,7 @@ class StaticMultiUECGWithDRXPolicy(StaticMultiUECGPolicy):
     def __init__(self, env: MultiUENRPuschEnv):
         """Select the moderate DRX profile and the shortest cell periods."""
         super().__init__(env)
+        # min() keeps the indices valid if a codebook was configured shorter.
         self.drx_idx = min(2, len(self.cfg.scheduler.drx_profile_choices) - 1)
         self.cell_dtx_idx = min(1, len(self.cfg.cell_dtx_period_choices) - 1)
         self.cell_drx_idx = min(1, len(self.cfg.cell_drx_period_choices) - 1)
@@ -155,6 +146,7 @@ class StaticMultiUECGWithDRXPolicy(StaticMultiUECGPolicy):
         deterministic: bool = True,
     ) -> Tuple[np.ndarray, None]:
         """Return the fixed CG + DRX action."""
+        # Same grant for every UE as in the parent class, plus the DRX profile
         actions = [
             (self.period_idx, self.prb_idx, 0, 2, self.drx_idx)
             for _ in range(self.num_ues)
@@ -196,6 +188,7 @@ class TrafficAwareMultiUEPolicy(BaseMultiUEPolicy):
             buf = float(ue_obs[k, 0])
             arr = float(ue_obs[k, 2])
             prio = float(ue_obs[k, 10])
+            # The small constant orders idle UEs by priority.
             urgencies.append((prio * (buf + 0.5 * arr + 1e-4), k))
         urgencies.sort(reverse=True)
 
@@ -204,6 +197,7 @@ class TrafficAwareMultiUEPolicy(BaseMultiUEPolicy):
         ] * self.num_ues
         any_backlog = False
 
+        # Serve the most urgent UE first, while the PRB budget lasts.
         for _, k in urgencies:
             buf = float(ue_obs[k, 0])
             hol = float(ue_obs[k, 1])
@@ -221,6 +215,8 @@ class TrafficAwareMultiUEPolicy(BaseMultiUEPolicy):
                 prb_idx = 0
                 drx_idx = len(self.cfg.scheduler.drx_profile_choices) - 1
             else:
+                # Short period if the delay or the queue is critical, otherwise the next longer
+                # one
                 period_idx = 1 if (hol > 0.5 or buf > 0.25) else min(2, len(period_choices) - 1)
                 desired_prbs = int(np.clip(np.ceil((buf + arr) * 48.0), 4, 48))
                 capped_prbs = min(desired_prbs, remaining_prb_budget)
@@ -233,10 +229,12 @@ class TrafficAwareMultiUEPolicy(BaseMultiUEPolicy):
                     remaining_prb_budget -= prb_choices[prb_idx]
                 else:
                     period_idx = 0
+                # Keep the UE awake when its delay budget is nearly used up.
                 drx_idx = 0 if hol > 0.6 else 1
 
             # 2. Repetitions & MCS offset based on channel quality
             rep_idx = 1 if (sinr_norm < 0.35 and has_demand) else 0
+            # Correct the link adaptation if too many or hardly any blocks fail.
             if bler > 0.12:
                 mcs_idx = 1  # -2 MCS step
             elif sinr_norm > 0.75 and bler < 0.03:
@@ -255,11 +253,6 @@ class TrafficAwareMultiUEPolicy(BaseMultiUEPolicy):
         return self._encode_actions(final_actions, cell_dtx_idx, cell_drx_idx), None
 
 
-# =====================================================================
-# 2. Main CLI Entry Point
-# =====================================================================
-
-
 def get_multi_ue_baselines(env: MultiUENRPuschEnv) -> List[BaseMultiUEPolicy]:
     """The four multi-UE reference policies, sized for `env`."""
     return [
@@ -268,87 +261,3 @@ def get_multi_ue_baselines(env: MultiUENRPuschEnv) -> List[BaseMultiUEPolicy]:
         StaticMultiUECGWithDRXPolicy(env),
         TrafficAwareMultiUEPolicy(env),
     ]
-
-
-def parse_args() -> argparse.Namespace:
-    """Define and parse the command line; unset options keep the YAML value."""
-    parser = argparse.ArgumentParser(
-        description="Multi-UE Benchmark & PPO Trainer for 5G NR PUSCH CG + DTX/DRX"
-    )
-    parser.add_argument(
-        "--config", nargs="+", default=[], metavar="YAML",
-        help="Extra YAML files merged over the defaults in configs/.",
-    )
-    parser.add_argument("--timesteps", type=int, help="Total PPO training timesteps.")
-    parser.add_argument("--episode-slots", type=int, help="Slots per simulation episode.")
-    parser.add_argument("--eval-episodes", type=int, help="Evaluation episodes per policy.")
-    parser.add_argument("--seed", type=int, help="Random seed.")
-    parser.add_argument(
-        "--output-dir", default="results/multi_ue",
-        help="Directory for the model, logs and benchmark JSON.",
-    )
-    parser.add_argument(
-        "--skip-ppo", action="store_true", help="Only evaluate the baselines, without PPO."
-    )
-    return parser.parse_args()
-
-
-def main() -> None:
-    """Evaluate the baselines, train PPO and export the comparison."""
-    args = parse_args()
-    cfg = apply_overrides(
-        load_config(args.config),
-        {
-            ("simulation", "seed"): args.seed,
-            ("simulation", "episode_slots"): args.episode_slots,
-            ("simulation", "eval_episodes"): args.eval_episodes,
-            ("ppo_multi_ue", "total_timesteps"): args.timesteps,
-        },
-    )
-    seed = int(cfg["simulation"]["seed"])
-    episodes = int(cfg["simulation"]["eval_episodes"])
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    def make_env(env_seed: Optional[int] = None) -> MultiUENRPuschEnv:
-        """Create an environment with its own copy of the configuration."""
-        return MultiUENRPuschEnv(build_multi_ue_config(cfg, seed=env_seed))
-
-    sample_env = make_env()
-    print(
-        f"[Multi-UE Setup] UEs={[p.traffic_type for p in sample_env.cfg.ue_profiles]}, "
-        f"Carrier PRBs={sample_env.cfg.total_carrier_prbs}, "
-        f"Episode Slots={sample_env.cfg.episode_slots}"
-    )
-
-    # 1. Reference baselines
-    results: Dict[str, Dict[str, Any]] = {}
-    for policy in get_multi_ue_baselines(sample_env):
-        print(f"[Eval] Running baseline: {policy.name} ...")
-        results[policy.name] = evaluate_policy(policy, make_env, episodes, seed + 500)
-
-    # 2. PPO agent
-    if not args.skip_ppo:
-        from src.models.ppo_agent import resolve_ppo_config, train_ppo_agent
-
-        ppo_cfg = resolve_ppo_config(cfg.get("ppo"), cfg.get("ppo_multi_ue"))
-        print(f"[Train] Training multi-UE PPO for {int(ppo_cfg['total_timesteps']):,} timesteps ...")
-        model, normalizer = train_ppo_agent(
-            [lambda rank=rank: make_env(seed + rank) for rank in range(int(ppo_cfg["n_envs"]))],
-            ppo_cfg,
-            out_dir,
-            seed=seed,
-        )
-        results["PPO-MultiUE-CG-DRX"] = evaluate_policy(
-            model, make_env, episodes, seed + 500, normalizer
-        )
-
-    # 3. Summary and JSON export
-    print("\n" + format_table(results, MULTI_UE_COLUMNS) + "\n")
-    out_json = out_dir / "multi_ue_benchmark_results.json"
-    out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"[Saved] Multi-UE benchmark results written to {out_json}")
-
-
-if __name__ == "__main__":
-    main()

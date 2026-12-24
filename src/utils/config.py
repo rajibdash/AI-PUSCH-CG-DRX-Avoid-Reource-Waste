@@ -25,6 +25,7 @@ from src.env.nr_pusch_env import EnvConfig, RewardWeights
 from src.env.phy_channel import ChannelConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# Merged in this order; a later file overrides the earlier ones.
 DEFAULT_CONFIG_FILES = tuple(
     REPO_ROOT / "configs" / name
     for name in (
@@ -36,6 +37,7 @@ DEFAULT_CONFIG_FILES = tuple(
     )
 )
 
+# Top-level sections allowed in a YAML file.
 SECTIONS = (
     "simulation", "traffic", "channel", "scheduler", "power", "reward_weights",
     "multi_ue", "predictor", "ppo", "ppo_multi_ue",
@@ -50,8 +52,10 @@ T = TypeVar("T")
 
 def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     """Return `base` updated recursively with `override`; lists are replaced."""
+    # Copy, so that neither input is modified.
     merged = deepcopy(base)
     for key, value in override.items():
+        # Merge nested sections key by key; replace everything else.
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = deep_merge(merged[key], value)
         else:
@@ -66,9 +70,11 @@ def load_config(extra_files: Optional[Iterable[str | Path]] = None) -> Dict[str,
         path = Path(path)
         if not path.is_file():
             raise FileNotFoundError(f"Configuration file not found: {path}")
+        # safe_load never executes code; an empty file counts as an empty mapping.
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict):
             raise ValueError(f"{path}: expected a mapping of sections at the top level")
+        # Check each file separately, so the error message names the faulty one.
         _check_keys(data, SECTIONS, str(path))
         cfg = deep_merge(cfg, data)
     return cfg
@@ -97,6 +103,7 @@ def section_to_dataclass(cls: Type[T], section: Optional[Dict[str, Any]], where:
         if default is not MISSING and isinstance(default, float) and value is not None:
             value = float(value)  # PyYAML reads "3e-4" as a string and "10" as an int
         kwargs[key] = _to_tuple(value)
+    # `extra` holds nested objects that were already built by the caller.
     kwargs.update(extra)
     return cls(**kwargs)
 
@@ -108,6 +115,7 @@ def _simulation_section(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 def build_env_config(cfg: Dict[str, Any]) -> EnvConfig:
     """Build the single-UE environment configuration."""
+    # Only the parameters of the selected traffic profile are used.
     traffic = cfg.get("traffic", {})
     profile = str(traffic.get("profile", "xr"))
     return section_to_dataclass(
@@ -129,6 +137,7 @@ def build_multi_ue_config(cfg: Dict[str, Any], seed: Optional[int] = None) -> Mu
     """Build the shared-carrier multi-UE environment configuration."""
     multi = dict(cfg.get("multi_ue", {}))
     traffic = cfg.get("traffic", {})
+    # Set aside the keys that need their own conversion.
     special = {key: multi.pop(key) for key in _MULTI_UE_SPECIAL if key in multi}
 
     scheduler_section = dict(cfg.get("scheduler", {}))
@@ -138,6 +147,7 @@ def build_multi_ue_config(cfg: Dict[str, Any], seed: Optional[int] = None) -> Mu
     )
     scheduler = section_to_dataclass(SchedulerConfig, scheduler_section, "scheduler")
 
+    # Use the simulation settings that exist in both environments.
     shared = {
         key: value
         for key, value in _simulation_section(cfg).items()
@@ -146,6 +156,7 @@ def build_multi_ue_config(cfg: Dict[str, Any], seed: Optional[int] = None) -> Mu
     extra: Dict[str, Any] = {}
     if "ue_profiles" in special:
         profiles = []
+        # Each UE starts from the defaults of its traffic type; its own values win.
         for idx, spec in enumerate(special["ue_profiles"]):
             spec = {"ue_id": idx, **spec}
             kind = str(spec.get("traffic_type", "xr"))
@@ -159,6 +170,7 @@ def build_multi_ue_config(cfg: Dict[str, Any], seed: Optional[int] = None) -> Mu
 
     return section_to_dataclass(
         MultiUEEnvConfig,
+        # Precedence from low to high: scheduler, simulation, multi_ue.
         {"total_carrier_prbs": scheduler.total_prbs, **shared, **multi},
         "multi_ue",
         scheduler=scheduler,
@@ -176,6 +188,7 @@ def apply_overrides(cfg: Dict[str, Any], overrides: Dict[Sequence[str], Any]) ->
     """Set ``{("section", "key"): value}`` entries whose value is not None."""
     merged = deepcopy(cfg)
     for (section, key), value in overrides.items():
+        # None means that the command-line option was not given.
         if value is not None:
             merged.setdefault(section, {})[key] = value
     return merged

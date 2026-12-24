@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Sequence
 import matplotlib.pyplot as plt
 import numpy as np
 
+# Warm colors for high power, blue shades for sleep
 _POWER_COLORS = {
     "TX": "#d62728",
     "ACTIVE": "#ff7f0e",
@@ -33,10 +34,13 @@ def plot_latency_cdf(
     """
     fig, ax = plt.subplots(figsize=(8.0, 4.8))
     for name, values in delays_ms.items():
+        # A policy that delivered nothing has no curve.
         if len(values) == 0:
             continue
+        # Empirical CDF: the i-th smallest delay has probability i / n.
         x = np.sort(np.asarray(values, dtype=np.float64))
         ax.step(x, np.arange(1, len(x) + 1) / len(x), where="post", label=name)
+    # Packets to the right of this line missed their delay budget.
     ax.axvline(pdb_ms, color="black", linestyle="--", linewidth=1.0, label=f"PDB ({pdb_ms:g} ms)")
     ax.set_xlabel("Uplink packet latency (ms)")
     ax.set_ylabel("CDF of delivered packets")
@@ -55,6 +59,7 @@ def record_trace(env: Any, policy: Any, num_slots: int = 200, seed: int = 0) -> 
     obs, _ = env.reset(seed=seed)
     if hasattr(policy, "reset"):
         policy.reset()
+    # Tracing is switched off again even if the policy raises an error.
     sim.record_trace = True
     try:
         done = False
@@ -76,6 +81,7 @@ def plot_slot_trace(
     title: str = "",
 ) -> Path:
     """Gantt chart of arrivals, CG occasions, PUSCH, UE power state and the cell state."""
+    # Time axis in ms, starting at 0
     t0 = trace[0]["slot"] * slot_duration_ms
     times = [row["slot"] * slot_duration_ms - t0 for row in trace]
     rows = ["Cell DRX (RX)", "Cell DTX (TX)", "UE power state", "PUSCH TX", "CG occasion", "Packet arrival"]
@@ -87,6 +93,7 @@ def plot_slot_trace(
         if spans:
             ax.broken_barh(spans, (row - 0.35, 0.7), facecolors=color, label=label)
 
+    # Rows 0-1: gNB receiver and transmitter; row 2: UE power state
     for row, key in enumerate(("cell_rx_active", "cell_tx_active")):
         # An underscore keeps the second row out of the legend.
         prefix = "_" if row else ""
@@ -94,10 +101,13 @@ def plot_slot_trace(
         draw(row, [not r[key] for r in trace], "#c7c7c7", f"{prefix}Cell sleep")
     for state, color in _POWER_COLORS.items():
         draw(2, [r["ue_power_states"][ue_id] == state for r in trace], color, f"UE {state}")
+    # Rows 3-5: transmissions, CG occasions and arrivals. A leading underscore hides the label
+    # from the legend.
     draw(3, [r["ue_tx_prbs"][ue_id] > 0 for r in trace], "#d62728", "_pusch")
     draw(4, [r["cg_occasion"][ue_id] for r in trace], "#9467bd", "_cg")
     draw(5, [r["arrived_bytes"][ue_id] > 0 for r in trace], "#222222", "_arrival")
 
+    # Axes, row names and a legend below the chart
     ax.set_yticks(range(len(rows)))
     ax.set_yticklabels(rows)
     ax.set_xlim(0.0, times[-1] + slot_duration_ms)

@@ -26,12 +26,14 @@ from src.utils.metrics import EpisodeMetricsTracker, cg_prb_shares
 
 
 def _packet(size: int, slot: int = 0, pdb_slots: int = 40, packet_id: int = 0) -> Packet:
+    # Packet with short defaults; its size is also its remaining size.
     return Packet(packet_id, slot, size, size, pdb_slots)
 
 
 def _scheduler(
     period: int = 10, prbs: int = 20, reps: int = 1, mcs: int = 12, **cfg: Any
 ) -> NRMacScheduler:
+    # One UE with an active CG; extra keywords go to SchedulerConfig.
     mac = NRMacScheduler(config=SchedulerConfig(**cfg))
     mac.apply_ai_action(
         0,
@@ -43,6 +45,7 @@ def _scheduler(
 
 
 def _run(mac: NRMacScheduler, slots: int, start: int = 0, bler: float = 0.0) -> List[Dict[str, Any]]:
+    # bler=0 makes every transmission succeed, bler=1 makes every one fail.
     rng = np.random.default_rng(42)
     return [
         mac.step_slot(slot, bler_per_ue=np.full(mac.num_ues, bler), rng=rng)
@@ -51,6 +54,7 @@ def _run(mac: NRMacScheduler, slots: int, start: int = 0, bler: float = 0.0) -> 
 
 
 def _total(stats: List[Dict[str, Any]], key: str) -> float:
+    # Sum one counter over all simulated slots.
     return sum(s[key] for s in stats)
 
 
@@ -59,26 +63,31 @@ class TestTransportBlocks:
         assert compute_tbs_bytes(0, 10) == 0
 
     def test_monotonic_with_prbs_and_mcs(self) -> None:
+        # More PRBs or a higher MCS must carry more data.
         assert 0 < compute_tbs_bytes(4, 10) < compute_tbs_bytes(24, 10)
         assert 0 < compute_tbs_bytes(12, 4) < compute_tbs_bytes(12, 20)
 
     @pytest.mark.parametrize("payload", [1, 64, 1200, 5000])
     @pytest.mark.parametrize("mcs", [0, 10, 28])
     def test_prbs_for_bytes_is_the_smallest_fit(self, payload: int, mcs: int) -> None:
+        # n PRBs are enough, n - 1 are not.
         n = prbs_for_bytes(payload, mcs)
         assert compute_tbs_bytes(n, mcs) >= payload
         assert compute_tbs_bytes(n - 1, mcs) < payload
 
     def test_link_adaptation_meets_target_bler(self) -> None:
+        # The selected MCS must keep the 10% target from poor to good links.
         for sinr in (0.0, 8.0, 16.0, 24.0):
             assert compute_bler(sinr, select_mcs(sinr, 0.1)) <= 0.1 + 1e-9
 
     def test_combining_lowers_bler(self) -> None:
+        # Two combined copies must be more reliable than one.
         assert compute_bler(5.0, 12, num_combined=2) < compute_bler(5.0, 12)
 
 
 class TestCGWaste:
     def test_empty_occasion_is_skipped_but_still_reserved(self) -> None:
+        # No data: the UE stays silent, but its 20 PRBs are lost for others.
         slot = _run(_scheduler(autonomous_tx=True), 1)[0]
         assert slot["cg_occasions_total"] == slot["cg_occasions_idle"] == 1
         assert slot["cg_occasions_skipped"] == 1
@@ -86,6 +95,7 @@ class TestCGWaste:
         assert slot["ue_power_states"] == ["ACTIVE"]
 
     def test_empty_occasion_without_skipping_sends_padding_bsr(self) -> None:
+        # Without skipping the UE wastes transmit energy on padding as well.
         slot = _run(_scheduler(autonomous_tx=False), 1)[0]
         assert slot["cg_occasions_skipped"] == 0
         assert slot["cg_occasions_padding_bsr"] == 1
@@ -94,6 +104,7 @@ class TestCGWaste:
         assert slot["ue_power_states"] == ["TX"]
 
     def test_partial_and_repetition_waste_are_conserved(self) -> None:
+        # 64 bytes in a 24-PRB grant sent twice: 2 x 24 = 48 PRBs are reserved.
         mac = _scheduler(prbs=24, reps=2)
         mac.enqueue_packets(0, [_packet(64)])
         stats = _run(mac, 2)
@@ -101,6 +112,7 @@ class TestCGWaste:
         assert _total(stats, "cg_prbs_wasted_rep") == 24
         assert _total(stats, "cg_prbs_utilized") > 0
         assert _total(stats, "cg_prbs_wasted_partial") > 0
+        # Every reserved PRB belongs to exactly one category.
         accounted = sum(
             _total(stats, key)
             for key in (
@@ -112,26 +124,32 @@ class TestCGWaste:
         assert _total(stats, "delivered_bytes") == 64
 
     def test_prb_shares_sum_to_one(self) -> None:
+        # A mix of used and idle occasions, so that several shares are non-zero.
         mac = _scheduler(period=4, prbs=24, reps=2)
         mac.enqueue_packets(0, [_packet(64)])
         tracker = EpisodeMetricsTracker()
         for slot in _run(mac, 40):
             tracker.update(slot)
         assert sum(cg_prb_shares(tracker.summary()).values()) == pytest.approx(1.0)
+        # Without any CG PRBs all shares are 0 instead of failing.
         assert set(cg_prb_shares(EpisodeMetricsTracker().summary()).values()) == {0.0}
 
     def test_expiry_during_bundle_does_not_credit_later_packet(self) -> None:
         """Regression: a transport block must only deliver packets it was built from."""
+        # Packet 0 expires while its 4-slot bundle is on air ...
         mac = _scheduler(period=8, prbs=16, reps=4)
         mac.enqueue_packets(0, [_packet(100, pdb_slots=1, packet_id=0)])
         stats = _run(mac, 3)
+        # ... and packet 1 arrives before the bundle ends.
         mac.enqueue_packets(0, [_packet(100, slot=3, packet_id=1)])
         stats += _run(mac, 1, start=3)
+        # Packet 0 completes late; packet 1 is still waiting.
         assert _total(stats, "dropped_packets") == 0
         assert _total(stats, "completed_packets") == _total(stats, "late_packets") == 1
         assert [p.packet_id for p in mac.ues[0].packet_queue] == [1]
 
     def test_overlapping_grants_collide_and_priority_wins(self) -> None:
+        # Two UEs request 40 PRBs each on a 50-PRB carrier.
         mac = NRMacScheduler(
             num_ues=2, config=SchedulerConfig(total_prbs=50), priority_weights=[1.0, 2.0]
         )
@@ -140,6 +158,7 @@ class TestCGWaste:
                 ue, dict(cg_active=True, periodicity_slots=4, num_prbs=40, mcs_index=10)
             )
         slot = _run(mac, 1)[0]
+        # UE 1 has the higher priority and gets all 40 PRBs, UE 0 the remaining 10.
         assert [s["cg_prbs_allocated"] for s in slot["per_ue"]] == [10, 40]
         assert slot["cg_prbs_collided"] == 30
 
@@ -149,12 +168,14 @@ class TestDynamicGrant:
         mac = NRMacScheduler()  # CG starts deactivated
         mac.enqueue_packets(0, [_packet(200)])
         stats = _run(mac, 8)
+        # SR in slot 0, grant after the default processing delay of 4 slots
         assert [s["slot"] for s in stats if s["sr_count"]] == [0]
         assert [s["slot"] for s in stats if s["dg_grants"]] == [4]
         assert _total(stats, "cg_occasions_total") == 0
         assert _total(stats, "delivered_bytes") == 200
 
     def test_underprovisioned_cg_falls_back_to_dg(self) -> None:
+        # 4 PRBs cannot carry 2000 bytes, so the BSR must trigger a Dynamic Grant.
         mac = _scheduler(period=16, prbs=4, mcs=4)
         mac.enqueue_packets(0, [_packet(2000)])
         stats = _run(mac, 10)
@@ -163,6 +184,7 @@ class TestDynamicGrant:
         assert _total(stats, "delivered_bytes") == 2000
 
     def test_expired_packets_are_dropped(self) -> None:
+        # The first grant comes in slot 4, after the 2-slot delay budget.
         mac = NRMacScheduler()
         mac.enqueue_packets(0, [_packet(200, pdb_slots=2)])
         stats = _run(mac, 6)
@@ -171,6 +193,7 @@ class TestDynamicGrant:
 
 
 def _pattern(cycle: int = 16, on: int = 2, align: bool = True) -> CellPatternConfig:
+    # By default the cell is active in slots 0-1 of every 16.
     return CellPatternConfig(enabled=True, cycle_slots=cycle, on_slots=on, align_to_cg=align)
 
 
@@ -182,6 +205,7 @@ class TestCellDtxDrx:
 
     @staticmethod
     def _sr_and_grant_slots(dtx: CellPatternConfig, drx: CellPatternConfig):
+        # The packet arrives in slot 3, just after the active window has closed.
         mac = NRMacScheduler()
         mac.configure_cell(dtx=dtx, drx=drx)
         _run(mac, 3)
@@ -193,10 +217,12 @@ class TestCellDtxDrx:
         )
 
     def test_drx_delays_sr(self) -> None:
+        # SR opportunities come every 4 slots; Cell DRX holds the SR until slot 16.
         assert self._sr_and_grant_slots(ALWAYS_ON, ALWAYS_ON) == ([4], [8])
         assert self._sr_and_grant_slots(ALWAYS_ON, _pattern()) == ([16], [20])
 
     def test_dtx_does_not_delay_sr_or_its_grant(self) -> None:
+        # The gNB always answers an SR, even outside its Cell DTX window.
         assert self._sr_and_grant_slots(_pattern(), ALWAYS_ON) == ([4], [8])
 
     @pytest.mark.parametrize(
@@ -207,6 +233,7 @@ class TestCellDtxDrx:
         mac = _scheduler(period=32, prbs=4, mcs=4)
         mac.configure_cell(dtx=dtx, drx=drx)
         mac.enqueue_packets(0, [_packet(400)])
+        # Slot 4 is outside the window: Cell DTX moves the grant to slot 16.
         stats = _run(mac, 20)
         assert [s["slot"] for s in stats if s["dg_grants"]] == [grant_slot]
 
@@ -214,10 +241,13 @@ class TestCellDtxDrx:
         mac = NRMacScheduler()
         mac.configure_cell(dtx=_pattern(cycle=32), drx=ALWAYS_ON)
         mac.enqueue_packets(0, [_packet(200)])
+        # The first attempt in slot 4 fails; the retransmission follows after 8 slots of RTT.
         stats = _run(mac, 5, bler=1.0) + _run(mac, 10, start=5)
         assert [s["slot"] for s in stats if s["dg_grants"]] == [4, 12]
 
     def test_only_unaligned_drx_suppresses_cg_occasions(self) -> None:
+        # Occasions in slots 0, 2, 4 and 6; the window covers slots 0-1. Only unaligned Cell DRX
+        # loses the three outside it.
         for dtx, drx, used, suppressed in (
             (_pattern(8), ALWAYS_ON, 4, 0),
             (ALWAYS_ON, _pattern(8), 4, 0),
@@ -230,6 +260,7 @@ class TestCellDtxDrx:
             assert _total(stats, "cg_occasions_suppressed") == suppressed
 
     def test_each_direction_sleeps_and_saves_energy_on_its_own(self) -> None:
+        # Sleep ratios (DTX, DRX) and gNB energy of an idle cell
         def summary(dtx: CellPatternConfig, drx: CellPatternConfig):
             mac = NRMacScheduler()
             mac.configure_cell(dtx=dtx, drx=drx)
@@ -244,11 +275,14 @@ class TestCellDtxDrx:
         dtx, e_dtx = summary(_pattern(), ALWAYS_ON)
         drx, e_drx = summary(ALWAYS_ON, _pattern())
         both, e_both = summary(_pattern(), _pattern())
+        # Active in 2 of 16 slots, i.e. asleep in 87.5% of them
         assert (on, dtx, drx, both) == ((0, 0), (0.875, 0), (0, 0.875), (0.875, 0.875))
+        # The transmitter draws more power, so Cell DTX saves more; the savings add up.
         assert e_both < e_dtx < e_drx < e_on
         assert (e_on - e_dtx) + (e_on - e_drx) == pytest.approx(e_on - e_both)
 
     def test_power_model_matches_readme_states(self) -> None:
+        # Watts x 1 ms = mJ, so the energies equal the power values of the README.
         power = PowerModelConfig()
         assert power.gnb_slot_energy_mj(True, True, 0, 1.0) == pytest.approx(180.0)
         assert power.gnb_slot_energy_mj(False, False, 0, 1.0) == pytest.approx(45.0)

@@ -10,9 +10,9 @@ forecaster, evaluates the non-AI baselines, trains a PPO agent via Stable-Baseli
 and exports a KPI table and ``benchmark_results.json``.
 
 Usage:
-    python train_ppo.py --skip-ppo                         # baselines only
-    python train_ppo.py --traffic xr --timesteps 150000
-    python train_ppo.py --traffic iiot --train-predictor --timesteps 200000
+    python scripts/train_ppo.py --skip-ppo                         # baselines only
+    python scripts/train_ppo.py --traffic xr --timesteps 150000
+    python scripts/train_ppo.py --traffic iiot --train-predictor --timesteps 200000
 
 Author: Rajib Dash
 """
@@ -21,64 +21,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Optional
 
-import gymnasium as gym
 import yaml
 
-from src.baselines import get_benchmark_baselines
-from src.env.nr_pusch_env import EnvConfig, ForecasterAugmentedEnv, NRPuschCgDrxEnv
-from src.env.traffic_models import build_traffic_generator, generate_arrival_trace
-from src.models.traffic_predictor import PredictorConfig, TrafficForecasterService
-from src.utils.config import apply_overrides, build_env_config, load_config, section_to_dataclass
-from src.utils.evaluation import SINGLE_UE_COLUMNS, evaluate_policy, format_table
+# Make the `src` package importable when the script is run from any directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-_PREDICTOR_RUN_KEYS = ("pretrain_slots", "epochs", "batch_size", "pos_weight")
-
-
-def pretrain_traffic_forecaster(
-    cfg: Dict[str, Any], env_cfg: EnvConfig, seed: int
-) -> TrafficForecasterService:
-    """Train the GRU/TCN forecaster on a synthetic trace of the configured traffic."""
-    import torch
-
-    section = dict(cfg.get("predictor", {}))
-    run = {key: section.pop(key) for key in _PREDICTOR_RUN_KEYS if key in section}
-    torch.manual_seed(seed)
-    service = TrafficForecasterService(section_to_dataclass(PredictorConfig, section, "predictor"))
-
-    num_slots = int(run.pop("pretrain_slots", 40_000))
-    generator = build_traffic_generator(
-        env_cfg.traffic_profile,
-        slot_duration_ms=env_cfg.scheduler.slot_duration_ms,
-        seed=seed,
-        overrides=env_cfg.traffic_params,
-    )
-    arrivals = generate_arrival_trace(generator, num_slots)
-    # Approximate the queue with a constant drain for a realistic buffer feature.
-    buffers = arrivals.copy()
-    for t in range(1, num_slots):
-        buffers[t] = max(0.0, buffers[t - 1] + arrivals[t] - 1500.0)
-
-    print(
-        f"[Forecaster] Pre-training {service.cfg.architecture.upper()} on "
-        f"{num_slots} {env_cfg.traffic_profile.upper()} slots..."
-    )
-    history = service.train(service.build_dataset_from_trace(arrivals, buffers), **run)
-    print(f"[Forecaster] Final training loss: {history['total_loss'][-1]:.4f}")
-    return service
-
-
-def make_env(
-    env_cfg: EnvConfig,
-    forecaster: Optional[TrafficForecasterService] = None,
-    seed: Optional[int] = None,
-) -> gym.Env:
-    """Create the environment; each one gets its own forecaster history."""
-    env = NRPuschCgDrxEnv(env_cfg, seed=seed)
-    return env if forecaster is None else ForecasterAugmentedEnv(env, forecaster.spawn())
+from src.baselines import get_benchmark_baselines  # noqa: E402
+from src.env.nr_pusch_env import make_env  # noqa: E402
+from src.models.pretraining import pretrain_traffic_forecaster  # noqa: E402
+from src.models.traffic_predictor import TrafficForecasterService  # noqa: E402
+from src.utils.config import apply_overrides, build_env_config, load_config  # noqa: E402
+from src.utils.evaluation import SINGLE_UE_COLUMNS, evaluate_policy, format_table  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -86,16 +44,19 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Train and benchmark AI-Assisted 5G NR PUSCH CG + DTX/DRX Scheduler."
     )
+    # Configuration files
     parser.add_argument(
         "--config", nargs="+", default=[], metavar="YAML",
         help="Extra YAML files merged over the defaults in configs/.",
     )
+    # Overrides of single YAML values
     parser.add_argument("--traffic", choices=["xr", "iiot", "mmpp"], help="Traffic profile.")
     parser.add_argument("--timesteps", type=int, help="Total PPO training timesteps.")
     parser.add_argument("--episode-slots", type=int, help="Slots per simulation episode.")
     parser.add_argument("--eval-episodes", type=int, help="Evaluation episodes per policy.")
     parser.add_argument("--lr", type=float, help="PPO learning rate.")
     parser.add_argument(
+        # Optional traffic predictor
         "--train-predictor", action="store_true",
         help="Pre-train the traffic predictor and feed its forecasts into the observations.",
     )
@@ -103,6 +64,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, help="Random seed.")
     parser.add_argument("--output-dir", help="Results root; files go to <output-dir>/<traffic>/.")
     parser.add_argument(
+        # Run mode
         "--skip-ppo", action="store_true", help="Only evaluate the baselines, without PPO."
     )
     return parser.parse_args()
@@ -111,6 +73,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     """Evaluate the baselines, train PPO and export the comparison."""
     args = parse_args()
+    # Precedence from low to high: default YAML files, --config files, options.
     cfg = apply_overrides(
         load_config(args.config),
         {
@@ -144,12 +107,14 @@ def main() -> None:
     # 2. Baselines (none of them reads the forecast features)
     print(f"[Eval] Evaluating non-AI baselines ({episodes} episodes each)...")
     results = {
+        # Evaluation seeds start at seed + 1000 and are never used for training.
         policy.name: evaluate_policy(policy, lambda: make_env(env_cfg), episodes, seed + 1000)
         for policy in get_benchmark_baselines(env_cfg.scheduler)
     }
 
     # 3. PPO agent
     if not args.skip_ppo:
+        # Imported here because Stable-Baselines3 is only needed for training.
         from src.models.ppo_agent import resolve_ppo_config, train_ppo_agent
 
         ppo_cfg = resolve_ppo_config(cfg.get("ppo"))
@@ -157,6 +122,7 @@ def main() -> None:
         start = time.time()
         model, normalizer = train_ppo_agent(
             [
+                # A different seed per environment makes their experience diverse.
                 lambda rank=rank: make_env(env_cfg, forecaster, seed + rank)
                 for rank in range(int(ppo_cfg["n_envs"]))
             ],
@@ -166,6 +132,7 @@ def main() -> None:
             eval_env_fn=lambda: make_env(env_cfg, forecaster),
         )
         print(f"[Train] Completed in {time.time() - start:.0f} s")
+        # Name the agent after its predictor, e.g. "PPO+GRU".
         label = "PPO" if forecaster is None else f"PPO+{forecaster.cfg.architecture.upper()}"
         results[label] = evaluate_policy(
             model, lambda: make_env(env_cfg, forecaster), episodes, seed + 1000, normalizer

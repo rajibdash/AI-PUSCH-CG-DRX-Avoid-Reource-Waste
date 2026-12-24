@@ -58,6 +58,7 @@ POLICY_LABELS = {
 }
 POLICY_ORDER = list(POLICY_LABELS)
 
+# One fixed color per policy in all figures
 POLICY_COLORS = {
     "DG-Only+C-DRX": "#6c757d",
     "Static-Aggressive-CG": "#8c1d18",
@@ -95,6 +96,7 @@ def plot_cg_waste_breakdown(
     labels = [POLICY_LABELS.get(p, p) for p in policies]
     x = np.arange(len(policies))
 
+    # Shares of all allocated CG PRBs; the four parts add up to 100%.
     shares = [cg_prb_shares(results[p]) for p in policies]
     useful_arr, idle_arr, partial_arr, rep_arr = (
         np.array([s[key] * 100.0 for s in shares])
@@ -104,6 +106,7 @@ def plot_cg_waste_breakdown(
     fig, ax = plt.subplots(figsize=(11.0, 5.0))
     width = 0.55
 
+    # Stack the segments: each one starts on top of the previous ones.
     ax.bar(x, useful_arr, width, label="Useful Payload PRBs", color="#2ca02c")
     ax.bar(x, idle_arr, width, bottom=useful_arr, label="Idle CG Occasion Waste", color="#d62728")
     ax.bar(
@@ -123,6 +126,7 @@ def plot_cg_waste_breakdown(
         color="#9467bd",
     )
 
+    # Label every bar; policies without CG have no bar and are marked N/A.
     for idx, p in enumerate(policies):
         if results[p].get("total_cg_prbs_allocated", 0.0) <= 0:
             ax.text(
@@ -214,6 +218,7 @@ def plot_latency_energy_pareto(
     ax2.bar(x, gnb_vals, width, bottom=ue_vals, label="gNB Energy (J/MB)", color="#aec7e8")
 
     for idx, p in enumerate(policies):
+        # Label each bar with the total, the UE part and the UE sleep ratio.
         tot = ue_vals[idx] + gnb_vals[idx]
         ue_sleep = results[p].get("ue_sleep_ratio", 0.0) * 100.0
         ax2.text(
@@ -225,6 +230,7 @@ def plot_latency_energy_pareto(
             fontsize=7.8,
         )
 
+    # Leave room for the three-line labels above the bars.
     max_y = float(np.max(ue_vals + gnb_vals)) if len(policies) > 0 else 1.0
     ax2.set_ylim(0, max_y * 1.22 if max_y > 0 else 1.0)
     ax2.set_ylabel("Total Energy per Delivered Payload (J / MB)")
@@ -306,6 +312,7 @@ def plot_multi_kpi_summary(
     rewards = [results[p].get("mean_reward", 0.0) for p in policies]
     bars = ax.bar(x, rewards, width=0.5, color=colors)
     for bar, val in zip(bars, rewards):
+        # Rewards are mostly negative: place the label outside the bar on either side of 0.
         va = "bottom" if val >= 0 else "top"
         offset = abs(val) * 0.03 if val != 0 else 0.5
         y_pos = val + offset if val >= 0 else val - offset
@@ -340,6 +347,7 @@ def generate_all_plots(
     out_dir = Path(output_dir) if output_dir is not None else results_path.parent / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # The JSON also holds run settings; the KPIs are under "results".
     with results_path.open("r", encoding="utf-8") as f:
         results = json.load(f)["results"]
 
@@ -378,6 +386,7 @@ def main() -> None:
         help="Directory to save PNG figures (default: figures/ next to the JSON file)",
     )
     args = parser.parse_args()
+    # Render the figures and list the files.
     files = generate_all_plots(args.results, args.out_dir)
     for f in files:
         print(f"Saved figure: {f}")
