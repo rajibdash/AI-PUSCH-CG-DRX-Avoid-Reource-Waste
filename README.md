@@ -621,7 +621,7 @@ Measured with the default configuration and seed 42: 5 evaluation episodes of 1 
 
 * **Single UE:** PPO has the best reward in all three scenarios and drops no packets (to the table's precision). It is not the best on every KPI: for XR, for example, Static-Aggressive-CG has about half the P99 latency, and several baselines use less gNB energy.
 * **CG waste:** PPO reaches this in different ways. For XR it raises PRB utilization to 37%. For MMPP it turns CG off and relies on Dynamic Grants, so it has no CG waste at all. For IIoT 78% of its CG occasions are still empty.
-* **Multi-UE:** PPO has the best reward (-27.9, against -52.9 for the best baseline; -25.5 against -52.4 with seed 7). It gives CG only to the periodic IIoT UEs, with a period of 10 slots that matches their traffic, and serves XR and bursty UEs with Dynamic Grants. Fewer than 1% of the CG occasions stay empty. Compared with PriorityDGOnly, deadline violations fall from 2.2% to 1.0%, gNB energy per MB by 36%, UE energy per MB by 11% and signaling (DCIs) by 15%, while P99 latency is slightly higher (8.8 instead of 8.0 ms). The grant size still depends on the training run: PRB utilization is 28% with seed 42 and 49% with seed 7.
+* **Multi-UE:** PPO has the best reward (-26.3, against -52.9 for the best baseline; -25.6 against -52.4 with seed 7). It gives CG only to the periodic IIoT UEs, with a period of 10 slots that matches their traffic, and serves XR and bursty UEs with Dynamic Grants. Fewer than 1% of the CG occasions stay empty. Compared with PriorityDGOnly, deadline violations fall from 2.2% to 0.8%, gNB energy per MB by 36%, UE energy per MB by 17% and signaling (DCIs) by 16%, while P99 latency is slightly higher (8.5 instead of 8.0 ms). The grant size still depends on the training run: PRB utilization is 25% with seed 42 and 58% with seed 7, where deadline violations are 1.2%.
 * **Traffic predictor:** nearly perfect for periodic IIoT traffic, but barely better than a constant forecast for XR and MMPP.
 
 These are results of one training seed and few episodes. Repeat them with several seeds before drawing firm conclusions.
@@ -675,10 +675,10 @@ These are results of one training seed and few episodes. Repeat them with severa
 | Policy | Reward | CG idle % | PRB util % | Collis. % | P99 ms | Viol. % | UE sleep % | Cell DTX % | Cell DRX % | UE mJ/MB | gNB J/MB |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | PriorityDGOnly | -52.9 | 0.0 | 0.0 | 0.0 | 8.03 | 2.2 | 0.0 | 0.0 | 0.0 | 1993 | 420 |
-| StaticMultiUECG | -72.4 | 67.3 | 16.6 | 0.0 | 10.06 | 1.1 | 0.0 | 0.0 | 0.0 | 2203 | 429 |
-| StaticMultiUECG+DRX | -62.4 | 64.3 | 18.5 | 0.0 | 12.20 | 0.9 | 39.0 | 68.3 | 27.9 | 1844 | 242 |
-| TrafficAwareMultiUE | -66.1 | 60.8 | 26.0 | 0.0 | 9.25 | 2.3 | 35.2 | 0.5 | 0.5 | 1694 | 424 |
-| PPO-MultiUE-CG-DRX | -27.9 | 0.4 | 28.4 | 0.0 | 8.80 | 1.0 | 19.7 | 60.5 | 0.0 | 1783 | 270 |
+| StaticMultiUECG | -69.2 | 67.3 | 16.7 | 0.0 | 8.70 | 0.7 | 0.0 | 0.0 | 0.0 | 2201 | 429 |
+| StaticMultiUECG+DRX | -59.7 | 63.7 | 18.7 | 0.0 | 10.60 | 1.0 | 39.2 | 68.5 | 46.8 | 1829 | 230 |
+| TrafficAwareMultiUE | -67.3 | 59.4 | 27.5 | 0.0 | 10.30 | 2.0 | 35.4 | 0.5 | 0.5 | 1697 | 424 |
+| PPO-MultiUE-CG-DRX | -26.3 | 0.1 | 24.6 | 0.0 | 8.46 | 0.8 | 29.1 | 60.7 | 0.0 | 1656 | 269 |
 
 ### 15.5 Traffic Predictor (GRU)
 
