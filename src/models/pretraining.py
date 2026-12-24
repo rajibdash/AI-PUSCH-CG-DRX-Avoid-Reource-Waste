@@ -24,7 +24,14 @@ _PREDICTOR_RUN_KEYS = ("pretrain_slots", "epochs", "batch_size", "pos_weight")
 def pretrain_traffic_forecaster(
     cfg: Dict[str, Any], env_cfg: EnvConfig, seed: int
 ) -> TrafficForecasterService:
-    """Train the GRU/TCN forecaster on a synthetic trace of the configured traffic."""
+    """
+    Train the GRU/TCN forecaster on a synthetic trace of the configured traffic.
+
+    Args:
+        cfg: merged YAML configuration
+        env_cfg: defines the traffic to imitate
+        seed: seed of the model and of the trace
+    """
     section = dict(cfg.get("predictor", {}))
     # Separate the training settings from the model hyperparameters.
     run = {key: section.pop(key) for key in _PREDICTOR_RUN_KEYS if key in section}

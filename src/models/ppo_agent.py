@@ -21,10 +21,12 @@ from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecEnv, VecNormalize
 
+# Function without arguments that creates an environment
 EnvFn = Callable[[], gym.Env]
 
 # File names inside the output directory, shared by saving and loading.
 MODEL_FILE = "ppo_agent.zip"
+# Running statistics of VecNormalize
 NORMALIZER_FILE = "vec_normalize.pkl"
 
 # Used for every setting that configs/train_ppo.yaml does not define.
@@ -52,6 +54,7 @@ DEFAULTS: Dict[str, Any] = {
 _PPO_FLOATS = (
     "learning_rate", "gamma", "gae_lambda", "clip_range", "ent_coef", "vf_coef", "max_grad_norm",
 )
+# Integer settings of the PPO constructor
 _PPO_INTS = ("n_steps", "batch_size", "n_epochs")
 
 
@@ -97,6 +100,15 @@ def train_ppo_agent(
     With `eval_env_fn`, the best intermediate model is kept in ``best_model/``.
     `vec_wrapper` may change the vectorized environment, e.g. into one agent per UE;
     ``total_timesteps`` counts decisions of the original environments either way.
+
+    Args:
+        env_fns: one environment factory per parallel environment
+        ppo_cfg: PPO settings; missing ones use DEFAULTS
+        output_dir: directory for model, normalizer and logs
+        seed: random seed of PPO and the environments
+        eval_env_fn: factory of the evaluation environment; None = no evaluation
+        verbose: 0 = silent, 1 = progress tables
+        vec_wrapper: optional transformation of the vectorized environment
     """
     cfg = resolve_ppo_config(ppo_cfg)
     out = Path(output_dir)
@@ -163,7 +175,13 @@ def train_ppo_agent(
 
 
 def load_ppo_agent(model_dir: str | Path, env_fn: EnvFn) -> Tuple[PPO, VecNormalize]:
-    """Load an agent and its frozen normalizer written by `train_ppo_agent`."""
+    """
+    Load an agent and its frozen normalizer written by `train_ppo_agent`.
+
+    Args:
+        model_dir: directory written by train_ppo_agent()
+        env_fn: factory of an environment with the same spaces
+    """
     path = Path(model_dir)
     vec_env = VecNormalize.load(str(path / NORMALIZER_FILE), DummyVecEnv([env_fn]))
     # Keep the training statistics fixed and return unscaled rewards.

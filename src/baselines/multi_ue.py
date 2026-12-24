@@ -18,7 +18,7 @@ from src.env.multi_ue_env import MultiUENRPuschEnv
 class BaseMultiUEPolicy:
     """Base interface compatible with Stable-Baselines3 .predict()."""
 
-    name: str = "BaseMultiUE"
+    name: str = "BaseMultiUE"              # Name in result tables and figures
 
     def __init__(self, env: MultiUENRPuschEnv):
         """Read the fleet size and codebooks from `env`."""
@@ -46,7 +46,14 @@ class BaseMultiUEPolicy:
         cell_dtx_idx: int,
         cell_drx_idx: int,
     ) -> np.ndarray:
-        """Flatten K per-UE 5-tuples plus both cell indices into a MultiDiscrete array."""
+        """
+        Flatten K per-UE 5-tuples plus both cell indices into a MultiDiscrete array.
+
+        Args:
+            per_ue_tuples: (period, PRB, repetition, MCS offset, DRX) indices of each UE
+            cell_dtx_idx: index of the Cell DTX period
+            cell_drx_idx: index of the Cell DRX period
+        """
         flat: List[int] = []
         for tup in per_ue_tuples:
             flat.extend(tup)
@@ -60,7 +67,16 @@ class BaseMultiUEPolicy:
         episode_start: Optional[np.ndarray] = None,
         deterministic: bool = True,
     ) -> Tuple[np.ndarray, None]:
-        """Return (action, state) like a Stable-Baselines3 model."""
+        """
+        Return (action, state) like a Stable-Baselines3 model.
+
+        Args:
+            obs: raw observation of the environment
+            state: unused; part of the Stable-Baselines3 interface
+            episode_start: unused; part of the Stable-Baselines3 interface
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         raise NotImplementedError
 
 
@@ -79,7 +95,16 @@ class PriorityDGOnlyMultiUEPolicy(BaseMultiUEPolicy):
         episode_start: Optional[np.ndarray] = None,
         deterministic: bool = True,
     ) -> Tuple[np.ndarray, None]:
-        """Return the fixed CG-disabled action."""
+        """
+        Return the fixed CG-disabled action.
+
+        Args:
+            obs: raw observation of the environment
+            state: unused; part of the Stable-Baselines3 interface
+            episode_start: unused; part of the Stable-Baselines3 interface
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         # Period 0 and PRB 0 disable CG; index 2 is an MCS offset of 0; DRX profile 0 is always
         # on.
         actions = [(0, 0, 0, 2, 0) for _ in range(self.num_ues)]
@@ -96,7 +121,12 @@ class StaticMultiUECGPolicy(BaseMultiUEPolicy):
     name = "StaticMultiUECG"
 
     def __init__(self, env: MultiUENRPuschEnv):
-        """Give every UE the largest PRB choice within an equal share of the carrier."""
+        """
+        Give every UE the largest PRB choice within an equal share of the carrier.
+
+        Args:
+            env: environment that the policy will control
+        """
         super().__init__(env)
         # Choose a non-colliding PRB bin per UE from cg_prb_choices
         prb_choices = self.cfg.scheduler.cg_prb_choices
@@ -114,7 +144,16 @@ class StaticMultiUECGPolicy(BaseMultiUEPolicy):
         episode_start: Optional[np.ndarray] = None,
         deterministic: bool = True,
     ) -> Tuple[np.ndarray, None]:
-        """Return the fixed always-on CG action."""
+        """
+        Return the fixed always-on CG action.
+
+        Args:
+            obs: raw observation of the environment
+            state: unused; part of the Stable-Baselines3 interface
+            episode_start: unused; part of the Stable-Baselines3 interface
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         # (period_idx, prb_idx, rep=1 [idx 0], mcs_offset=0 [idx 2], drx=0 [always-on])
         actions = [
             (self.period_idx, self.prb_idx, 0, 2, 0) for _ in range(self.num_ues)
@@ -131,7 +170,12 @@ class StaticMultiUECGWithDRXPolicy(StaticMultiUECGPolicy):
     name = "StaticMultiUECG+DRX"
 
     def __init__(self, env: MultiUENRPuschEnv):
-        """Select the moderate DRX profile and the shortest cell periods."""
+        """
+        Select the moderate DRX profile and the shortest cell periods.
+
+        Args:
+            env: environment that the policy will control
+        """
         super().__init__(env)
         # min() keeps the indices valid if a codebook was configured shorter.
         self.drx_idx = min(2, len(self.cfg.scheduler.drx_profile_choices) - 1)
@@ -145,7 +189,16 @@ class StaticMultiUECGWithDRXPolicy(StaticMultiUECGPolicy):
         episode_start: Optional[np.ndarray] = None,
         deterministic: bool = True,
     ) -> Tuple[np.ndarray, None]:
-        """Return the fixed CG + DRX action."""
+        """
+        Return the fixed CG + DRX action.
+
+        Args:
+            obs: raw observation of the environment
+            state: unused; part of the Stable-Baselines3 interface
+            episode_start: unused; part of the Stable-Baselines3 interface
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         # Same grant for every UE as in the parent class, plus the DRX profile
         actions = [
             (self.period_idx, self.prb_idx, 0, 2, self.drx_idx)
@@ -171,7 +224,16 @@ class TrafficAwareMultiUEPolicy(BaseMultiUEPolicy):
         episode_start: Optional[np.ndarray] = None,
         deterministic: bool = True,
     ) -> Tuple[np.ndarray, None]:
-        """Allocate CG PRBs in order of urgency until the carrier budget is used up."""
+        """
+        Allocate CG PRBs in order of urgency until the carrier budget is used up.
+
+        Args:
+            obs: raw observation of the environment
+            state: unused; part of the Stable-Baselines3 interface
+            episode_start: unused; part of the Stable-Baselines3 interface
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         ue_obs, _ = self._split_obs(obs)
         prb_choices = self.cfg.scheduler.cg_prb_choices
         period_choices = self.cfg.scheduler.cg_period_choices

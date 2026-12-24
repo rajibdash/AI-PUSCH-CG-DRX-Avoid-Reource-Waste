@@ -24,7 +24,9 @@ from src.env.mac_scheduler import SchedulerConfig
 _DEFAULT_SCHEDULER = SchedulerConfig()
 CG_PERIODS_SLOTS = list(_DEFAULT_SCHEDULER.cg_period_choices)    # 0 -> disabled (DG-only)
 CG_PRB_OPTIONS = list(_DEFAULT_SCHEDULER.cg_prb_choices)
+# MCS indices, from robust to fast
 CG_MCS_OPTIONS = list(_DEFAULT_SCHEDULER.cg_mcs_choices)
+# Repetitions per CG occasion
 CG_REP_OPTIONS = list(_DEFAULT_SCHEDULER.cg_rep_choices)
 DRX_CYCLE_OPTIONS = list(_DEFAULT_SCHEDULER.drx_cycle_choices)   # 0 -> always active
 CELL_DTX_OPTIONS = [0, 1]
@@ -48,7 +50,13 @@ class BaseSchedulerPolicy(ABC):
     """Abstract base policy compatible with NRPuschCgDrxEnv."""
 
     def __init__(self, name: str, scheduler: Optional[SchedulerConfig] = None) -> None:
-        """Store the display name and the codebooks used to encode actions."""
+        """
+        Store the display name and the codebooks used to encode actions.
+
+        Args:
+            name: name in result tables and figures
+            scheduler: codebooks used to encode the actions; None = the defaults
+        """
         self.name = name
         self.sched = scheduler or SchedulerConfig()
 
@@ -66,7 +74,18 @@ class BaseSchedulerPolicy(ABC):
         cell_dtx: bool,
         cell_drx: bool,
     ) -> np.ndarray:
-        """Encode physical parameters as the nearest MultiDiscrete action indices."""
+        """
+        Encode physical parameters as the nearest MultiDiscrete action indices.
+
+        Args:
+            cg_period_slots: CG period in slots; 0 disables CG
+            cg_prbs: PRBs per CG occasion
+            cg_mcs: MCS index of the CG
+            cg_reps: PUSCH repetitions per CG occasion
+            drx_cycle_slots: UE DRX cycle in slots; 0 = always awake
+            cell_dtx: True lets the gNB transmitter sleep in the UE DRX pattern
+            cell_drx: True lets the gNB receiver sleep in the UE DRX pattern
+        """
         sched = self.sched
         # A requested CG period or DRX cycle must never round to "disabled", hence the separate
         # lookup for active values.
@@ -96,7 +115,14 @@ class BaseSchedulerPolicy(ABC):
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
-        """Return (action, state) tuple compatible with Stable-Baselines3 interface."""
+        """
+        Return (action, state) tuple compatible with Stable-Baselines3 interface.
+
+        Args:
+            observation: raw observation of NRPuschCgDrxEnv
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         raise NotImplementedError
 
 
@@ -114,7 +140,15 @@ class DynamicGrantOnlyPolicy(BaseSchedulerPolicy):
         cell_drx_enabled: bool = True,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
-        """Build the fixed CG-disabled action."""
+        """
+        Build the fixed CG-disabled action.
+
+        Args:
+            drx_cycle_slots: UE DRX cycle in slots; 0 = always awake
+            cell_dtx_enabled: use Cell DTX (gNB transmitter sleep)
+            cell_drx_enabled: use Cell DRX (gNB receiver sleep)
+            scheduler: codebooks used to encode the actions; None = the defaults
+        """
         super().__init__(name="DG-Only", scheduler=scheduler)
         # CG disabled; PRB / MCS / repetition entries are unused placeholders.
         self._fixed_action = self._action(
@@ -124,7 +158,14 @@ class DynamicGrantOnlyPolicy(BaseSchedulerPolicy):
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
-        """Return the fixed action regardless of the observation."""
+        """
+        Return the fixed action regardless of the observation.
+
+        Args:
+            observation: raw observation of NRPuschCgDrxEnv
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         # A copy, so that callers cannot modify the stored action.
         return self._fixed_action.copy(), None
 
@@ -145,7 +186,16 @@ class StaticCGPolicy(BaseSchedulerPolicy):
         cg_reps: int = 1,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
-        """Build the fixed always-on CG action."""
+        """
+        Build the fixed always-on CG action.
+
+        Args:
+            cg_period_slots: CG period in slots; 0 disables CG
+            cg_prbs: PRBs per CG occasion
+            cg_mcs: MCS index of the CG
+            cg_reps: PUSCH repetitions per CG occasion
+            scheduler: codebooks used to encode the actions; None = the defaults
+        """
         super().__init__(name="Static-CG-NoDRX", scheduler=scheduler)
         # UE DRX, Cell DTX and Cell DRX disabled
         self._fixed_action = self._action(
@@ -155,7 +205,14 @@ class StaticCGPolicy(BaseSchedulerPolicy):
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
-        """Return the fixed action regardless of the observation."""
+        """
+        Return the fixed action regardless of the observation.
+
+        Args:
+            observation: raw observation of NRPuschCgDrxEnv
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         return self._fixed_action.copy(), None
 
 
@@ -177,7 +234,19 @@ class StaticCGWithDRXPolicy(BaseSchedulerPolicy):
         cell_drx_enabled: bool = True,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
-        """Build the fixed CG + DRX action."""
+        """
+        Build the fixed CG + DRX action.
+
+        Args:
+            cg_period_slots: CG period in slots; 0 disables CG
+            cg_prbs: PRBs per CG occasion
+            cg_mcs: MCS index of the CG
+            cg_reps: PUSCH repetitions per CG occasion
+            drx_cycle_slots: UE DRX cycle in slots; 0 = always awake
+            cell_dtx_enabled: use Cell DTX (gNB transmitter sleep)
+            cell_drx_enabled: use Cell DRX (gNB receiver sleep)
+            scheduler: codebooks used to encode the actions; None = the defaults
+        """
         super().__init__(name="Static-CG+DRX", scheduler=scheduler)
         # The action never changes, so encode it only once.
         self._fixed_action = self._action(
@@ -193,7 +262,14 @@ class StaticCGWithDRXPolicy(BaseSchedulerPolicy):
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
-        """Return the fixed action regardless of the observation."""
+        """
+        Return the fixed action regardless of the observation.
+
+        Args:
+            observation: raw observation of NRPuschCgDrxEnv
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         return self._fixed_action.copy(), None
 
 
@@ -223,7 +299,14 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
         high_load_thresh: float = 0.35,
         scheduler: Optional[SchedulerConfig] = None,
     ) -> None:
-        """Set the CG idle ratio that suspends CG and the load that shortens its period."""
+        """
+        Set the CG idle ratio that suspends CG and the load that shortens its period.
+
+        Args:
+            idle_suspend_thresh: CG idle ratio above which CG is suspended
+            high_load_thresh: load above which the CG period is shortened
+            scheduler: codebooks used to encode the actions; None = the defaults
+        """
         super().__init__(name="Heuristic-Adaptive", scheduler=scheduler)
         self.idle_suspend_thresh = idle_suspend_thresh
         self.high_load_thresh = high_load_thresh
@@ -231,7 +314,14 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
-        """Pick MCS and repetitions from SINR, then CG period, PRBs and DRX cycle from load."""
+        """
+        Pick MCS and repetitions from SINR, then CG period, PRBs and DRX cycle from load.
+
+        Args:
+            observation: raw observation of NRPuschCgDrxEnv
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         obs = np.asarray(observation, dtype=np.float32)
         # Read the needed features; defaults cover shorter observation vectors.
         buf_norm = float(obs[0]) if obs.size > 0 else 0.0
@@ -275,7 +365,12 @@ class HeuristicTrafficAwarePolicy(BaseSchedulerPolicy):
 
 
 def get_all_baselines(scheduler: Optional[SchedulerConfig] = None) -> List[BaseSchedulerPolicy]:
-    """Instantiate the standard suite of non-AI benchmark policies."""
+    """
+    Instantiate the standard suite of non-AI benchmark policies.
+
+    Args:
+        scheduler: codebooks used to encode the actions; None = the defaults
+    """
     # From no CG to static CG, CG with sleep, and adaptive control
     return [
         DynamicGrantOnlyPolicy(drx_cycle_slots=16, scheduler=scheduler),

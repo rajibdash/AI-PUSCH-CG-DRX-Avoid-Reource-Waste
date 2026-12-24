@@ -63,38 +63,45 @@ class SchedulerConfig:
 
     # Single-UE action codebooks (index 0 of the period / DRX tables disables them)
     cg_period_choices: Tuple[int, ...] = (0, 2, 4, 8, 16, 32)
-    cg_prb_choices: Tuple[int, ...] = (4, 8, 16, 32, 64)
-    cg_mcs_choices: Tuple[int, ...] = (4, 10, 16, 22, 27)
-    cg_rep_choices: Tuple[int, ...] = (1, 2, 4)
-    drx_cycle_choices: Tuple[int, ...] = (0, 8, 16, 32, 64)
+    cg_prb_choices: Tuple[int, ...] = (4, 8, 16, 32, 64)  # PRBs per occasion
+    cg_mcs_choices: Tuple[int, ...] = (4, 10, 16, 22, 27)  # MCS from robust to fast
+    cg_rep_choices: Tuple[int, ...] = (1, 2, 4)  # PUSCH repetitions per occasion
+    drx_cycle_choices: Tuple[int, ...] = (0, 8, 16, 32, 64)  # UE DRX cycle in slots
 
     # Multi-UE action codebooks
     mcs_offset_choices: Tuple[int, ...] = (-4, -2, 0, 2, 4)
+    # UE DRX as (on-duration, cycle) in slots; (0, 0) = always awake
     drx_profile_choices: Tuple[Tuple[int, int], ...] = ((0, 0), (4, 8), (8, 16), (16, 32))
-    cell_dtx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
-    cell_dtx_on_ratio: float = 0.25
-    cell_drx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
-    cell_drx_on_ratio: float = 0.25
+    cell_dtx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)  # Cell DTX cycle in slots
+    cell_dtx_on_ratio: float = 0.25        # Active share of the Cell DTX cycle
+    cell_drx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)  # Cell DRX cycle in slots
+    cell_drx_on_ratio: float = 0.25        # Active share of the Cell DRX cycle
     # True: the gNB also receives CG occasions outside the Cell DRX window.
     # False: UEs do not transmit on them, as in plain Rel-18 Cell DRX.
     cell_drx_align_to_cg: bool = True
 
     # DRX timers derived from the selected cycle
-    drx_on_duration_ratio: float = 0.25
-    drx_on_duration_max_slots: int = 8
-    drx_inactivity_slots: int = 4
+    drx_on_duration_ratio: float = 0.25    # On-duration as a share of the cycle
+    drx_on_duration_max_slots: int = 8     # Upper limit of the on-duration
+    drx_inactivity_slots: int = 4          # drx-InactivityTimer
     harq_rtt_slots: int = 8                # drx-HARQ-RTT-TimerUL
     harq_retx_timer_slots: int = 4         # drx-RetransmissionTimerUL
 
     # HARQ and Dynamic Grant procedure
-    max_harq_retx: int = 3
+    max_harq_retx: int = 3                 # Retransmissions before HARQ gives up
     combining_gain_db: float = 3.0         # Chase-combining gain per doubling
     sr_period_slots: int = 4               # PUCCH SR opportunity periodicity
     dg_grant_delay_slots: int = 4          # gNB processing from SR/BSR to PUSCH
-    dg_max_prbs: int = 48
-    dg_target_bler: float = 0.1
-    dg_default_mcs: int = 14
+    dg_max_prbs: int = 48                  # Largest Dynamic Grant
+    dg_target_bler: float = 0.1            # BLER target of link adaptation
+    dg_default_mcs: int = 14               # MCS without a channel model
     pdb_discard_factor: float = 1.0        # Drop packets older than factor x PDB
+
+    # Optional procedures, off by default and enabled for the multi-UE cell
+    cg_retx_by_dg: bool = False            # Resend a failed CG block with a Dynamic Grant
+    cg_sr_delay_slots: int = 0             # Longest wait for CG before an SR; 0 = one period
+    cg_align_to_arrivals: bool = False     # Start CG occasions when packets usually arrive
+    cell_dtx_backlog_hold: bool = False    # Keep serving a UE outside Cell DTX until it is empty
 
     @property
     def re_per_prb(self) -> int:
@@ -102,7 +109,13 @@ class SchedulerConfig:
         return usable_re_per_prb(self.dmrs_overhead_ratio)
 
     def drx_config_for_cycle(self, cycle_slots: int, on_slots: Optional[int] = None) -> DRXConfig:
-        """Build a DRXConfig for a cycle length; a cycle of 0 disables DRX."""
+        """
+        Build a DRXConfig for a cycle length; a cycle of 0 disables DRX.
+
+        Args:
+            cycle_slots: DRX cycle in slots; 0 disables DRX
+            on_slots: on-duration in slots; None derives it from the cycle
+        """
         # DRX disabled: only the HARQ timers keep their values.
         if cycle_slots <= 0:
             return DRXConfig(
@@ -126,7 +139,13 @@ class SchedulerConfig:
         )
 
     def cell_pattern(self, cycle_slots: int, on_slots: int) -> CellPatternConfig:
-        """Build a Cell DTX or Cell DRX pattern; a cycle of 0 keeps that direction on."""
+        """
+        Build a Cell DTX or Cell DRX pattern; a cycle of 0 keeps that direction on.
+
+        Args:
+            cycle_slots: cycle length in slots; 0 disables the pattern
+            on_slots: active slots at the start of each cycle
+        """
         if cycle_slots <= 0:
             return CellPatternConfig(enabled=False)
         return CellPatternConfig(
@@ -156,11 +175,11 @@ class CGConfig:
 class _Bundle:
     """An in-flight CG occasion spanning `total_slots` PUSCH repetitions."""
 
-    slots_left: int
-    total_slots: int
-    prbs: int
-    mcs: int
-    tbs_bytes: int
+    slots_left: int                        # Repetitions still to be sent
+    total_slots: int                       # Repetitions of the whole bundle
+    prbs: int                              # PRBs reserved in every slot
+    mcs: int                               # MCS index of the block
+    tbs_bytes: int                         # Transport block size
     transmit: bool                    # UE transmits PUSCH (False when the occasion is skipped)
     payload_bytes: int = 0            # Higher-layer bytes in the transport block
 
@@ -169,30 +188,31 @@ class _Bundle:
 class UEState:
     """Per-UE MAC buffer, C-DRX state machine and grant configuration."""
 
-    ue_id: int
-    priority_weight: float = 1.0
-    buffer_bytes: int = 0
-    head_of_line_delay_slots: int = 0
-    packet_queue: Deque[Packet] = field(default_factory=deque)
+    ue_id: int                             # Index of the UE
+    priority_weight: float = 1.0           # Higher values are scheduled first
+    buffer_bytes: int = 0                  # Bytes waiting in the queue
+    head_of_line_delay_slots: int = 0      # Age of the oldest packet
+    packet_queue: Deque[Packet] = field(default_factory=deque)  # Waiting packets, oldest first
 
-    cg: CGConfig = field(default_factory=CGConfig)
-    drx_ctrl: UeDrxController = field(default_factory=UeDrxController)
+    cg: CGConfig = field(default_factory=CGConfig)  # Current Configured Grant
+    drx_ctrl: UeDrxController = field(default_factory=UeDrxController)  # C-DRX timers
 
     # Dynamic Grant (DG) state
     # sr_pending: the UE wants a grant. dg_grant_slot: first slot in which it may be sent.
     sr_pending: bool = False
-    dg_grant_slot: Optional[int] = None
-    dg_mcs: int = 14
+    dg_grant_slot: Optional[int] = None    # None = no grant is planned
+    dg_mcs: int = 14                       # MCS used without a channel model
+    dtx_hold: bool = False  # Cell DTX is suspended for this UE until its queue is empty
 
     # Failed attempts of the current payload, and the CG bundle on air (if any)
     harq_retx_count: int = 0
-    bundle: Optional[_Bundle] = None
-    power_state: str = "ACTIVE"
+    bundle: Optional[_Bundle] = None       # CG occasion in progress
+    power_state: str = "ACTIVE"            # State in the last slot, to detect wake-ups
 
     # Arrivals and signaling accumulated between slots
     arrived_bytes: int = 0
-    arrived_packets: int = 0
-    pending_dci: int = 0
+    arrived_packets: int = 0               # Number of new packets
+    pending_dci: int = 0                   # DCIs caused by reconfigurations
 
     @property
     def drx(self) -> DRXConfig:
@@ -212,45 +232,45 @@ class UEState:
 
 # Additive statistics of one slot. All are kept per UE and summed for the cell.
 COUNTER_KEYS = (
-    "arrived_bytes",
-    "arrived_packets",
-    "cg_occasions_total",
-    "cg_occasions_idle",
-    "cg_occasions_skipped",
-    "cg_occasions_padding_bsr",
-    "cg_occasions_used",
-    "cg_occasions_suppressed",
-    "cg_occasions_underprovisioned",
-    "cg_collisions",
-    "cg_prbs_requested",
-    "cg_prbs_collided",
-    "cg_prbs_allocated",
-    "cg_prbs_utilized",
-    "cg_prbs_wasted_idle",
-    "cg_prbs_wasted_partial",
-    "cg_prbs_wasted_rep",
-    "cg_tbs_bytes_reserved",
-    "cg_payload_bytes",
-    "dg_prbs_allocated",
-    "dg_grants",
-    "dg_payload_bytes",
-    "sr_count",
-    "pdcch_dci_count",
-    "payload_bytes_transmitted",
-    "delivered_bytes",
-    "padding_bytes_transmitted",
-    "header_bytes_transmitted",
-    "tb_transmissions",
-    "harq_nacks",
-    "harq_failures",
-    "completed_packets",
-    "late_packets",
-    "dropped_packets",
-    "dropped_bytes",
-    "ue_tx_slots",
-    "ue_awake_slots",
-    "ue_deep_wakeups",
-    "ue_energy_mj",
+    "arrived_bytes",                    # New data
+    "arrived_packets",                  # New packets
+    "cg_occasions_total",               # CG occasions that reserved PRBs
+    "cg_occasions_idle",                # ... of these without payload
+    "cg_occasions_skipped",             # ... idle and not transmitted
+    "cg_occasions_padding_bsr",         # ... idle, sent as padding
+    "cg_occasions_used",                # ... with payload
+    "cg_occasions_suppressed",          # Lost because the gNB receiver slept
+    "cg_occasions_underprovisioned",    # Too small for the waiting data
+    "cg_collisions",                    # Occasions that got fewer PRBs than configured
+    "cg_prbs_requested",                # PRBs configured for the occasions
+    "cg_prbs_collided",                 # PRBs missing on a full carrier
+    "cg_prbs_allocated",                # PRBs reserved, all repetitions included
+    "cg_prbs_utilized",                 # ... carrying payload
+    "cg_prbs_wasted_idle",              # ... lost in idle occasions
+    "cg_prbs_wasted_partial",           # ... lost to padding
+    "cg_prbs_wasted_rep",               # ... used by repetitions
+    "cg_tbs_bytes_reserved",            # Capacity of the reserved PRBs
+    "cg_payload_bytes",                 # Payload sent on CG
+    "dg_prbs_allocated",                # PRBs of Dynamic Grants
+    "dg_grants",                        # Dynamic Grants
+    "dg_payload_bytes",                 # Payload sent on Dynamic Grants
+    "sr_count",                         # Scheduling Requests
+    "pdcch_dci_count",                  # DCIs for grants and reconfigurations
+    "payload_bytes_transmitted",        # Payload sent, with retransmissions
+    "delivered_bytes",                  # Payload decoded by the gNB
+    "padding_bytes_transmitted",        # Padding sent
+    "header_bytes_transmitted",         # MAC headers sent
+    "tb_transmissions",                 # Transport blocks sent
+    "harq_nacks",                       # ... not decoded
+    "harq_failures",                    # Blocks given up by HARQ
+    "completed_packets",                # Packets fully delivered
+    "late_packets",                     # ... after their delay budget
+    "dropped_packets",                  # Packets discarded as expired
+    "dropped_bytes",                    # Bytes of these packets
+    "ue_tx_slots",                      # Slots in which the UE transmits
+    "ue_awake_slots",                   # Slots in which the UE is awake
+    "ue_deep_wakeups",                  # Wake-ups from deep sleep
+    "ue_energy_mj",                     # UE energy
 )
 
 
@@ -289,6 +309,12 @@ class NRMacScheduler:
 
         Higher `priority_weights` are served first when PRBs run short; the default
         gives every UE equal priority with a rotating tie-break.
+
+        Args:
+            num_ues: number of UEs in the cell
+            config: carrier, timers and codebooks; None = the defaults
+            power: power model; None = the defaults
+            priority_weights: one weight per UE
         """
         self.num_ues = num_ues
         self.cfg = config or SchedulerConfig()
@@ -333,11 +359,23 @@ class NRMacScheduler:
             self.ues.append(ue)
 
     def compute_tbs_bytes(self, num_prbs: int, mcs_index: int) -> int:
-        """Compute Transport Block Size (bytes) per simplified 3GPP TS 38.214."""
+        """
+        Compute Transport Block Size (bytes) per simplified 3GPP TS 38.214.
+
+        Args:
+            num_prbs: number of allocated PRBs
+            mcs_index: MCS index, 0 to 28
+        """
         return compute_tbs_bytes(num_prbs, mcs_index, self.usable_re_per_prb)
 
     def enqueue_packets(self, ue_id: int, packets: Sequence[Packet]) -> None:
-        """Insert newly arrived uplink packets into the UE RLC/MAC buffer."""
+        """
+        Insert newly arrived uplink packets into the UE RLC/MAC buffer.
+
+        Args:
+            ue_id: index of the UE
+            packets: new packets in order of arrival
+        """
         ue = self.ues[ue_id]
         for pkt in packets:
             if pkt.remaining_bytes > 0:
@@ -352,9 +390,13 @@ class NRMacScheduler:
         Apply scheduler configuration updates for a UE.
 
         CG keys: cg_active, periodicity_slots, num_prbs, mcs_index, repetitions,
-        skip_tx_enabled. DRX keys: drx_cycle_slots, on_duration_slots,
+        skip_tx_enabled, slot_offset. DRX keys: drx_cycle_slots, on_duration_slots,
         inactivity_timer_slots. Returns True if the CG configuration changed,
         which costs one CS-RNTI DCI (reported in the next slot's statistics).
+
+        Args:
+            ue_id: index of the UE
+            action: new values for any of the keys above; missing keys keep their value
         """
         ue = self.ues[ue_id]
         cg = ue.cg
@@ -376,6 +418,7 @@ class NRMacScheduler:
         if "skip_tx_enabled" in action:
             cg.skip_tx_enabled = bool(action["skip_tx_enabled"])
 
+        # Remember the new values to compare them with the old ones.
         after = (cg.active, cg.periodicity_slots, cg.num_prbs, cg.mcs_index, cg.repetitions)
         changed = after != before
         if changed:
@@ -383,6 +426,13 @@ class NRMacScheduler:
             if cg.active and (not before[0] or before[1] != cg.periodicity_slots):
                 # (Re)activation anchors the first occasion at the next slot.
                 cg.slot_offset = self.next_slot % cg.periodicity_slots
+        if "slot_offset" in action and cg.active:
+            offset = int(action["slot_offset"]) % cg.periodicity_slots
+            if offset != cg.slot_offset and not changed:
+                # Moving the occasions of a running CG needs a reactivation DCI.
+                changed = True
+                ue.pending_dci += 1
+            cg.slot_offset = offset
 
         # DRX is reconfigured only on a real change, so running timers are not disturbed.
         if "drx_cycle_slots" in action:
@@ -396,7 +446,13 @@ class NRMacScheduler:
         return changed
 
     def configure_cell(self, dtx: CellPatternConfig, drx: CellPatternConfig) -> None:
-        """Set the independent Rel-18 Cell DTX (downlink) and Cell DRX (uplink) patterns."""
+        """
+        Set the independent Rel-18 Cell DTX (downlink) and Cell DRX (uplink) patterns.
+
+        Args:
+            dtx: pattern of the gNB transmitter
+            drx: pattern of the gNB receiver
+        """
         self.cell_dtx.reconfigure(dtx)
         self.cell_drx.reconfigure(drx)
 
@@ -414,11 +470,21 @@ class NRMacScheduler:
         )
 
     def _cg_repetitions(self, cg: CGConfig) -> int:
-        """Repetitions per occasion, capped so bundles never overlap the next occasion."""
+        """
+        Repetitions per occasion, capped so bundles never overlap the next occasion.
+
+        Args:
+            cg: CG configuration of the UE
+        """
         return max(1, min(cg.repetitions, cg.periodicity_slots))
 
     def update_drx_states(self, current_slot: int) -> None:
-        """Advance UE C-DRX timers and evaluate the gNB Cell DTX and Cell DRX windows."""
+        """
+        Advance UE C-DRX timers and evaluate the gNB Cell DTX and Cell DRX windows.
+
+        Args:
+            current_slot: slot index since the start of the episode
+        """
         rx_active = self.cell_drx.is_active(current_slot)
         if not rx_active:
             # Outside its window the gNB still receives ongoing CG bundles and, if
@@ -434,7 +500,13 @@ class NRMacScheduler:
             ue.drx_ctrl.step(current_slot, sr_pending=ue.sr_pending)
 
     def _cell_usable_for_cg(self, slot: int, repetitions: int) -> bool:
-        """True if the cell receives during all slots of a CG bundle starting at `slot`."""
+        """
+        True if the cell receives during all slots of a CG bundle starting at `slot`.
+
+        Args:
+            slot: slot index since the start of the episode
+            repetitions: slots that the bundle occupies
+        """
         cfg = self.cell_drx.config
         if not cfg.enabled or cfg.align_to_cg:
             return True
@@ -445,11 +517,15 @@ class NRMacScheduler:
         True if a Dynamic Grant can reach the UE in `slot`.
 
         Cell DTX blocks grants for new transmissions outside its active window, but
-        the UE keeps monitoring PDCCH while an SR or a HARQ retransmission is pending.
+        the UE keeps monitoring PDCCH while an SR or a HARQ retransmission is pending,
+        or while Cell DTX is suspended for its backlog (`cell_dtx_backlog_hold`).
         """
+        # A UE that sleeps in its own C-DRX cycle cannot be reached in any case.
         if not (ue.is_awake or ue.sr_pending):
             return False
-        return self.cell_dtx.is_active(slot) or ue.sr_pending or ue.harq_retx_count > 0
+        if self.cell_dtx.is_active(slot) or ue.dtx_hold:
+            return True
+        return ue.sr_pending or ue.harq_retx_count > 0
 
     def _is_sr_occasion(self, ue: UEState, slot: int) -> bool:
         """True if the UE has a PUCCH SR opportunity in `slot` (staggered by UE id)."""
@@ -465,7 +541,17 @@ class NRMacScheduler:
         bler_per_ue: Optional[np.ndarray],
         channels: Optional[Sequence[UplinkChannel]],
     ) -> float:
-        """Block error rate from the fixed override, the channel model, or 0 without either."""
+        """
+        Block error rate from the fixed override, the channel model, or 0 without either.
+
+        Args:
+            ue: state of the UE; updated in place
+            num_prbs: number of allocated PRBs
+            mcs: MCS index of the block
+            num_combined: received copies of the block that are combined
+            bler_per_ue: fixed block error rate per UE, mainly for tests; None = use `channels`
+            channels: fading channel of each UE; None = no channel model
+        """
         if bler_per_ue is not None:
             return float(bler_per_ue[ue.ue_id])
         if channels is not None:
@@ -480,6 +566,10 @@ class NRMacScheduler:
 
         The payload stays queued either way; after `max_harq_retx` retransmissions the
         combining gain is lost and the next attempt starts a new HARQ process.
+
+        Args:
+            ue: state of the UE; updated in place
+            stats: counters of this slot; updated in place
         """
         stats["harq_nacks"] += 1
         ue.harq_retx_count += 1
@@ -489,7 +579,14 @@ class NRMacScheduler:
             stats["harq_failures"] += 1
 
     def _purge_expired(self, ue: UEState, current_slot: int, stats: Dict[str, Any]) -> None:
-        """Drop packets that exceeded their Packet Delay Budget."""
+        """
+        Drop packets that exceeded their Packet Delay Budget.
+
+        Args:
+            ue: state of the UE; updated in place
+            current_slot: slot index since the start of the episode
+            stats: counters of this slot; updated in place
+        """
         if not ue.packet_queue:
             return
         if ue.bundle is not None and ue.bundle.payload_bytes > 0:
@@ -514,7 +611,15 @@ class NRMacScheduler:
     def _start_cg_bundle(
         self, ue: UEState, stats: Dict[str, Any], slot: int, available_prbs: int
     ) -> int:
-        """Open a CG occasion for the UE and return the PRBs it reserves."""
+        """
+        Open a CG occasion for the UE and return the PRBs it reserves.
+
+        Args:
+            ue: state of the UE; updated in place
+            stats: counters of this slot; updated in place
+            slot: slot index since the start of the episode
+            available_prbs: PRBs of the carrier that are still free
+        """
         cg = ue.cg
         reps = self._cg_repetitions(cg)
         # The gNB would not receive this occasion, so the UE does not use it.
@@ -576,7 +681,17 @@ class NRMacScheduler:
         bler_per_ue: Optional[np.ndarray],
         channels: Optional[Sequence[UplinkChannel]],
     ) -> None:
-        """Decode a completed CG bundle and drain the buffer on success."""
+        """
+        Decode a completed CG bundle and drain the buffer on success.
+
+        Args:
+            ue: state of the UE; updated in place
+            stats: counters of this slot; updated in place
+            slot: slot index since the start of the episode
+            rng: random generator; None keeps or creates a private one
+            bler_per_ue: fixed block error rate per UE, mainly for tests; None = use `channels`
+            channels: fading channel of each UE; None = no channel model
+        """
         bundle = ue.bundle
         # A skipped occasion sends nothing: no HARQ process and no DRX timers.
         if bundle is None or not bundle.transmit:
@@ -595,11 +710,21 @@ class NRMacScheduler:
             ue.harq_retx_count = 0
         else:
             self._on_nack(ue, stats)
+            if self.cfg.cg_retx_by_dg and ue.dg_grant_slot is None:
+                # Do not wait for the next occasion: grant the retransmission after one RTT.
+                ue.dg_grant_slot = slot + max(1, self.cfg.harq_rtt_slots)
 
     def _select_dg_allocation(
         self, ue: UEState, available_prbs: int, channels: Optional[Sequence[UplinkChannel]]
     ) -> Tuple[int, int]:
-        """Size a Dynamic Grant from the reported buffer; returns (prbs, mcs)."""
+        """
+        Size a Dynamic Grant from the reported buffer; returns (prbs, mcs).
+
+        Args:
+            ue: state of the UE; updated in place
+            available_prbs: PRBs of the carrier that are still free
+            channels: fading channel of each UE; None = no channel model
+        """
         need_bytes = ue.buffer_bytes + self.MAC_SUBHEADER_BYTES
         limit = min(self.cfg.dg_max_prbs, available_prbs)
         # Without a channel model there is no SINR, so use the default MCS.
@@ -628,6 +753,12 @@ class NRMacScheduler:
 
         Block errors use `bler_per_ue` if given, otherwise the per-UE `channels`
         with link-level BLER curves; with neither, transmissions always succeed.
+
+        Args:
+            current_slot: slot index since the start of the episode
+            bler_per_ue: fixed block error rate per UE, mainly for tests; None = use `channels`
+            rng: random generator; None keeps or creates a private one
+            channels: fading channel of each UE; None = no channel model
         """
         if rng is None:
             rng = self._rng
@@ -641,6 +772,7 @@ class NRMacScheduler:
             stats["pdcch_dci_count"] = ue.pending_dci
             ue.arrived_bytes = ue.arrived_packets = ue.pending_dci = 0
             self._purge_expired(ue, current_slot, stats)
+            ue.dtx_hold = ue.dtx_hold and ue.buffer_bytes > 0
 
         self.update_drx_states(current_slot)
         if any(stats["pdcch_dci_count"] for stats in per_ue):
@@ -700,8 +832,11 @@ class NRMacScheduler:
             cg_serving = ue.cg.active and ue.cg.num_prbs > 0
             if ue.buffer_bytes > 0 and ue.dg_grant_slot is None and not ue.sr_pending:
                 # With CG configured, an SR is only raised once CG failed to serve
-                # the head-of-line packet within one period (SR delay timer).
-                if not cg_serving or ue.head_of_line_delay_slots > ue.cg.periodicity_slots:
+                # the head-of-line packet in time (SR delay timer).
+                sr_delay = ue.cg.periodicity_slots
+                if cfg.cg_sr_delay_slots > 0:
+                    sr_delay = min(sr_delay, cfg.cg_sr_delay_slots)
+                if not cg_serving or ue.head_of_line_delay_slots > sr_delay:
                     ue.sr_pending = True
             if ue.sr_pending and ue.dg_grant_slot is None:
                 if self.cell_rx_active and self._is_sr_occasion(ue, current_slot):
@@ -759,6 +894,11 @@ class NRMacScheduler:
                 next_grant = current_slot + max(1, cfg.harq_rtt_slots)
             # Data left in the queue keeps the grant chain going without a new SR.
             ue.dg_grant_slot = next_grant if ue.buffer_bytes > 0 else None
+            if cfg.cell_dtx_backlog_hold and ue.buffer_bytes > 0 and not ue.dtx_hold:
+                if self.cell_dtx.config.enabled:
+                    # One more DCI suspends Cell DTX for this UE, which is listening now.
+                    ue.dtx_hold = True
+                    stats["pdcch_dci_count"] += 1
 
         # 4. Energy accounting
         ue_power_states: List[str] = []
@@ -815,7 +955,15 @@ class NRMacScheduler:
     def _drain_buffer(
         self, ue: UEState, capacity_bytes: int, current_slot: int, stats: Dict[str, Any]
     ) -> int:
-        """FIFO packet transmission from the UE buffer up to capacity_bytes."""
+        """
+        FIFO packet transmission from the UE buffer up to capacity_bytes.
+
+        Args:
+            ue: state of the UE; updated in place
+            capacity_bytes: payload bytes that were decoded
+            current_slot: slot index since the start of the episode
+            stats: counters of this slot; updated in place
+        """
         remaining_cap = capacity_bytes
         transmitted = 0
 
@@ -845,7 +993,13 @@ class NRMacScheduler:
         return transmitted
 
     def get_state_summary(self, current_slot: int, ue_id: int = 0) -> Dict[str, float]:
-        """Snapshot of one UE's MAC state for building observations."""
+        """
+        Snapshot of one UE's MAC state for building observations.
+
+        Args:
+            current_slot: slot index since the start of the episode
+            ue_id: index of the UE
+        """
         ue = self.ues[ue_id]
         cg = ue.cg
         if cg.active and cg.num_prbs > 0:

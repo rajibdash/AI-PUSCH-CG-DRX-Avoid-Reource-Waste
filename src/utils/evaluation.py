@@ -37,6 +37,14 @@ def evaluate_policy(
     Episode `i` uses seed ``base_seed + i``, so every policy faces the same traffic
     and fading. Percentile KPIs are means of the per-episode percentiles; pass a
     list as `delays_ms` to also collect every packet delay (for latency CDFs).
+
+    Args:
+        policy: object with a predict() method
+        env_fn: factory of the environment
+        n_episodes: episodes to average over
+        base_seed: seed of the first episode
+        vec_normalize: normalizer saved with a PPO model; None = raw observations
+        delays_ms: list that receives every packet delay
     """
     summaries: List[Dict[str, Any]] = []
     rewards: List[float] = []
@@ -83,6 +91,7 @@ def evaluate_policy(
 # (heading, KPI key, scale, format)
 Column = Tuple[str, str, float, str]
 
+# Table of the single-UE benchmark
 SINGLE_UE_COLUMNS: Tuple[Column, ...] = (
     ("Reward", "mean_reward", 1.0, ".1f"),
     ("Mbps", "goodput_mbps", 1.0, ".3f"),
@@ -97,6 +106,7 @@ SINGLE_UE_COLUMNS: Tuple[Column, ...] = (
     ("gNB J/MB", "gnb_energy_mj_per_mb", 1e-3, ".0f"),
 )
 
+# Table of the multi-UE benchmark
 MULTI_UE_COLUMNS: Tuple[Column, ...] = (
     ("Reward", "mean_reward", 1.0, ".1f"),
     ("CG idle %", "cg_idle_ratio", 100.0, ".1f"),
@@ -113,7 +123,13 @@ MULTI_UE_COLUMNS: Tuple[Column, ...] = (
 
 
 def format_table(results: Dict[str, Dict[str, Any]], columns: Sequence[Column]) -> str:
-    """Render KPI results as a Markdown table."""
+    """
+    Render KPI results as a Markdown table.
+
+    Args:
+        results: KPIs per policy
+        columns: columns to print
+    """
     # Header and alignment row: policy names left, numbers right
     lines = [
         "| Policy | " + " | ".join(c[0] for c in columns) + " |",

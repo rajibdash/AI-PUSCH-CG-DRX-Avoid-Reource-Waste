@@ -38,9 +38,9 @@ class PredictorConfig:
     hidden_dim: int = 32  # Hidden channels / GRU units
     num_layers: int = 2  # Stacked layers / TCN residual blocks
     kernel_size: int = 3  # Causal conv kernel size (for TCN)
-    dropout: float = 0.1
-    learning_rate: float = 1e-3
-    weight_decay: float = 1e-4
+    dropout: float = 0.1                   # Dropout probability
+    learning_rate: float = 1e-3            # Step size of AdamW
+    weight_decay: float = 1e-4             # Regularization of AdamW
 
 
 # =====================================================================
@@ -62,7 +62,13 @@ class SlotFeatureBuffer:
     """
 
     def __init__(self, history_len: int = 32, period_ref: int = 40):
-        """`period_ref` is the reference period in slots of the time features."""
+        """
+        `period_ref` is the reference period in slots of the time features.
+
+        Args:
+            history_len: length of the window in slots
+            period_ref: reference period of the time features in slots
+        """
         self.history_len = history_len
         self.period_ref = max(1, period_ref)
         self._buffer: deque[np.ndarray] = deque(maxlen=history_len)
@@ -84,7 +90,14 @@ class SlotFeatureBuffer:
         arrived_bytes: int,
         buffer_bytes: int,
     ) -> np.ndarray:
-        """Push the latest slot observation and return updated (W, 5) window."""
+        """
+        Push the latest slot observation and return updated (W, 5) window.
+
+        Args:
+            slot_idx: index of the slot, for the phase feature
+            arrived_bytes: bytes that arrived in the slot
+            buffer_bytes: bytes waiting in the queue after the slot
+        """
         # Track the time since the last arrival; it is 0 in an arrival slot.
         arrived_flag = 1.0 if arrived_bytes > 0 else 0.0
         if arrived_bytes > 0:
@@ -126,7 +139,12 @@ class GRUTrafficPredictor(nn.Module):
     """
 
     def __init__(self, cfg: PredictorConfig):
-        """Build the GRU encoder and the arrival and size heads."""
+        """
+        Build the GRU encoder and the arrival and size heads.
+
+        Args:
+            cfg: architecture and hyperparameters
+        """
         super().__init__()
         self.cfg = cfg
         self.gru = nn.GRU(
@@ -177,7 +195,15 @@ class CausalConv1d(nn.Module):
         kernel_size: int,
         dilation: int = 1,
     ):
-        """Compute the left padding that keeps the output length unchanged."""
+        """
+        Compute the left padding that keeps the output length unchanged.
+
+        Args:
+            in_channels: input channels
+            out_channels: output channels
+            kernel_size: slots covered by the convolution kernel
+            dilation: distance in slots between kernel taps
+        """
         super().__init__()
         # A causal kernel looks back (kernel_size - 1) * dilation slots.
         self.pad = (kernel_size - 1) * dilation
@@ -190,7 +216,13 @@ class CausalConv1d(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Convolve (B, C, W) using only current and past slots."""
+        """
+        Convolve (B, C, W) using only current and past slots.
+
+        Args:
+            x: feature windows of shape (batch, slots, features); (batch, channels, slots)
+                inside the TCN
+        """
         x_padded = F.pad(x, (self.pad, 0))
         return self.conv(x_padded)
 
@@ -206,7 +238,16 @@ class TCNResidualBlock(nn.Module):
         dilation: int,
         dropout: float = 0.1,
     ):
-        """Stack two causal convolutions with a matching skip connection."""
+        """
+        Stack two causal convolutions with a matching skip connection.
+
+        Args:
+            in_channels: input channels
+            out_channels: output channels
+            kernel_size: slots covered by the convolution kernel
+            dilation: distance in slots between kernel taps
+            dropout: dropout probability
+        """
         super().__init__()
         self.conv1 = CausalConv1d(in_channels, out_channels, kernel_size, dilation)
         self.norm1 = nn.BatchNorm1d(out_channels)
@@ -224,7 +265,13 @@ class TCNResidualBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Return the activated sum of the skip and convolution paths."""
+        """
+        Return the activated sum of the skip and convolution paths.
+
+        Args:
+            x: feature windows of shape (batch, slots, features); (batch, channels, slots)
+                inside the TCN
+        """
         residual = self.downsample(x)
         out = self.drop1(F.gelu(self.norm1(self.conv1(x))))
         out = self.drop2(F.gelu(self.norm2(self.conv2(out))))
@@ -238,7 +285,12 @@ class TCNTrafficPredictor(nn.Module):
     """
 
     def __init__(self, cfg: PredictorConfig):
-        """Stack residual blocks whose dilation doubles per layer."""
+        """
+        Stack residual blocks whose dilation doubles per layer.
+
+        Args:
+            cfg: architecture and hyperparameters
+        """
         super().__init__()
         self.cfg = cfg
         layers: List[nn.Module] = []
@@ -281,7 +333,12 @@ class TCNTrafficPredictor(nn.Module):
 
 
 def build_predictor(cfg: PredictorConfig) -> nn.Module:
-    """Factory returning either GRUTrafficPredictor or TCNTrafficPredictor."""
+    """
+    Factory returning either GRUTrafficPredictor or TCNTrafficPredictor.
+
+    Args:
+        cfg: architecture and hyperparameters
+    """
     arch = cfg.architecture.lower().strip()
     if arch == "gru":
         return GRUTrafficPredictor(cfg)
@@ -303,7 +360,13 @@ class TrafficForecasterService:
     """
 
     def __init__(self, cfg: Optional[PredictorConfig] = None, device: str = "cpu"):
-        """Build the model, its optimizer and an empty online history."""
+        """
+        Build the model, its optimizer and an empty online history.
+
+        Args:
+            cfg: architecture and hyperparameters; None = the defaults
+            device: PyTorch device, e.g. "cpu"
+        """
         self.cfg = cfg or PredictorConfig()
         self.device = torch.device(device)
         self.model = build_predictor(self.cfg).to(self.device)
@@ -325,7 +388,13 @@ class TrafficForecasterService:
         self._slot_idx = 0
 
     def observe_slot(self, arrived_bytes: float, buffer_bytes: float) -> None:
-        """Append one simulated slot to the online history."""
+        """
+        Append one simulated slot to the online history.
+
+        Args:
+            arrived_bytes: bytes that arrived in the slot
+            buffer_bytes: bytes waiting in the queue after the slot
+        """
         self._history.update(self._slot_idx, int(arrived_bytes), int(buffer_bytes))
         self._slot_idx += 1
 
@@ -344,6 +413,11 @@ class TrafficForecasterService:
     ) -> TensorDataset:
         """
         Construct sliding-window (X, Y_prob, Y_size) tensors from a 1D slot trace.
+
+        Args:
+            arrived_bytes_trace: arrived bytes per slot
+            buffer_bytes_trace: queued bytes per slot; None = always empty
+            period_ref: reference period of the time features in slots
         """
         num_slots = len(arrived_bytes_trace)
         if buffer_bytes_trace is None:
@@ -391,6 +465,12 @@ class TrafficForecasterService:
 
         A `pos_weight` above 1 emphasizes the sparse arrival slots but inflates the
         predicted probabilities, and with them the expected byte volume.
+
+        Args:
+            dataset: output of build_dataset_from_trace()
+            epochs: passes over the dataset
+            batch_size: windows per gradient step
+            pos_weight: weight of slots with an arrival
         """
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
         bce_loss_fn = nn.BCEWithLogitsLoss(
@@ -475,12 +555,23 @@ class TrafficForecasterService:
         }
 
     def save(self, path: str) -> None:
-        """Save the configuration and weights."""
+        """
+        Save the configuration and weights.
+
+        Args:
+            path: checkpoint file to write
+        """
         torch.save({"cfg": self.cfg, "state_dict": self.model.state_dict()}, path)
 
     @classmethod
     def load(cls, path: str, device: str = "cpu") -> "TrafficForecasterService":
-        """Load a checkpoint written by `save`. It is unpickled, so only load trusted files."""
+        """
+        Load a checkpoint written by `save`. It is unpickled, so only load trusted files.
+
+        Args:
+            path: checkpoint file to read
+            device: PyTorch device, e.g. "cpu"
+        """
         ckpt = torch.load(path, map_location=device, weights_only=False)
         service = cls(cfg=ckpt["cfg"], device=device)
         service.model.load_state_dict(ckpt["state_dict"])

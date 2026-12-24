@@ -42,7 +42,13 @@ class _NormalizedPolicy:
         self.model, self.normalizer = model, normalizer
 
     def predict(self, obs: Any, deterministic: bool = True) -> Any:
-        """Normalize the raw observation, then query the PPO model."""
+        """
+        Normalize the raw observation, then query the PPO model.
+
+        Args:
+            obs: raw observation
+            deterministic: True selects the most likely action
+        """
         return self.model.predict(self.normalizer.normalize_obs(obs), deterministic=deterministic)
 
 

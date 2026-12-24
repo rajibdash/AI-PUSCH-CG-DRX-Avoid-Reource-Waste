@@ -24,6 +24,7 @@ from src.env.multi_ue_env import MultiUEEnvConfig, MultiUERewardWeights, UEProfi
 from src.env.nr_pusch_env import EnvConfig, RewardWeights
 from src.env.phy_channel import ChannelConfig
 
+# Root of the repository, so that configs/ is found from any directory
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # Merged in this order; a later file overrides the earlier ones.
 DEFAULT_CONFIG_FILES = tuple(
@@ -45,8 +46,9 @@ SECTIONS = (
 # Keys of `simulation` that steer the scripts rather than the environment.
 RUN_KEYS = ("seed", "eval_episodes", "output_dir")
 # Keys of `multi_ue` handled explicitly in build_multi_ue_config().
-_MULTI_UE_SPECIAL = ("cg_prb_choices", "reward_weights", "ue_profiles")
+_MULTI_UE_SPECIAL = ("scheduler", "reward_weights", "ue_profiles")
 
+# Type of the dataclass built by section_to_dataclass()
 T = TypeVar("T")
 
 
@@ -81,19 +83,37 @@ def load_config(extra_files: Optional[Iterable[str | Path]] = None) -> Dict[str,
 
 
 def _check_keys(data: Dict[str, Any], allowed: Iterable[str], where: str) -> None:
-    """Raise ValueError if `data` has keys outside `allowed`."""
+    """
+    Raise ValueError if `data` has keys outside `allowed`.
+
+    Args:
+        data: mapping to check
+        allowed: valid keys
+        where: name of the section or file for error messages
+    """
     unknown = sorted(set(data) - set(allowed))
     if unknown:
         raise ValueError(f"Unknown key(s) {unknown} in {where}; expected {sorted(allowed)}")
 
 
 def _to_tuple(value: Any) -> Any:
-    """Convert (nested) YAML lists to the tuples used by the dataclasses."""
+    """
+    Convert (nested) YAML lists to the tuples used by the dataclasses.
+
+    Args:
+        value: value read from YAML
+    """
     return tuple(_to_tuple(v) for v in value) if isinstance(value, (list, tuple)) else value
 
 
 def section_to_dataclass(cls: Type[T], section: Optional[Dict[str, Any]], where: str, **extra: Any) -> T:
-    """Instantiate dataclass `cls` from a YAML section, rejecting unknown keys."""
+    """
+    Instantiate dataclass `cls` from a YAML section, rejecting unknown keys.
+
+    Args:
+        section: its YAML section
+        where: name of the section or file for error messages
+    """
     section = dict(section or {})
     defaults = {f.name: f.default for f in fields(cls)}  # type: ignore[arg-type]
     _check_keys(section, defaults, where)
@@ -109,12 +129,22 @@ def section_to_dataclass(cls: Type[T], section: Optional[Dict[str, Any]], where:
 
 
 def _simulation_section(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Return the environment settings of `simulation`, without the script settings."""
+    """
+    Return the environment settings of `simulation`, without the script settings.
+
+    Args:
+        cfg: merged YAML configuration
+    """
     return {k: v for k, v in cfg.get("simulation", {}).items() if k not in RUN_KEYS}
 
 
 def build_env_config(cfg: Dict[str, Any]) -> EnvConfig:
-    """Build the single-UE environment configuration."""
+    """
+    Build the single-UE environment configuration.
+
+    Args:
+        cfg: merged YAML configuration
+    """
     # Only the parameters of the selected traffic profile are used.
     traffic = cfg.get("traffic", {})
     profile = str(traffic.get("profile", "xr"))
@@ -134,17 +164,20 @@ def build_env_config(cfg: Dict[str, Any]) -> EnvConfig:
 
 
 def build_multi_ue_config(cfg: Dict[str, Any], seed: Optional[int] = None) -> MultiUEEnvConfig:
-    """Build the shared-carrier multi-UE environment configuration."""
+    """
+    Build the shared-carrier multi-UE environment configuration.
+
+    Args:
+        cfg: merged YAML configuration
+        seed: seed of the first episode; None = random
+    """
     multi = dict(cfg.get("multi_ue", {}))
     traffic = cfg.get("traffic", {})
     # Set aside the keys that need their own conversion.
     special = {key: multi.pop(key) for key in _MULTI_UE_SPECIAL if key in multi}
 
-    scheduler_section = dict(cfg.get("scheduler", {}))
-    # A PRB choice of 0 must exist: the multi-UE action space uses it to disable CG.
-    scheduler_section["cg_prb_choices"] = special.get(
-        "cg_prb_choices", MultiUEEnvConfig().scheduler.cg_prb_choices
-    )
+    # `multi_ue.scheduler` overrides the shared scheduler section for this environment.
+    scheduler_section = {**cfg.get("scheduler", {}), **special.get("scheduler", {})}
     scheduler = section_to_dataclass(SchedulerConfig, scheduler_section, "scheduler")
 
     # Use the simulation settings that exist in both environments.
@@ -185,7 +218,13 @@ def build_multi_ue_config(cfg: Dict[str, Any], seed: Optional[int] = None) -> Mu
 
 
 def apply_overrides(cfg: Dict[str, Any], overrides: Dict[Sequence[str], Any]) -> Dict[str, Any]:
-    """Set ``{("section", "key"): value}`` entries whose value is not None."""
+    """
+    Set ``{("section", "key"): value}`` entries whose value is not None.
+
+    Args:
+        cfg: configuration to copy and change
+        overrides: new values by (section, key)
+    """
     merged = deepcopy(cfg)
     for (section, key), value in overrides.items():
         # None means that the command-line option was not given.

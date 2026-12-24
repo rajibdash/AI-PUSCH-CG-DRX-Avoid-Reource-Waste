@@ -19,6 +19,9 @@ def make_dg_only_baseline(scheduler: Optional[SchedulerConfig] = None) -> Dynami
     DG-only (SR + BSR + DCI) with a fixed C-DRX cycle and no Cell DTX or DRX.
 
     A 32-slot cycle gives the 4 ms (8-slot) on-duration of the README baseline.
+
+    Args:
+        scheduler: codebooks used to encode the actions; None = the defaults
     """
     policy = DynamicGrantOnlyPolicy(
         drx_cycle_slots=32, cell_dtx_enabled=False, cell_drx_enabled=False, scheduler=scheduler

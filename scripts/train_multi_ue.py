@@ -72,7 +72,12 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     def make_env(env_seed: Optional[int] = None) -> MultiUENRPuschEnv:
-        """Create an environment with its own copy of the configuration."""
+        """
+        Create an environment with its own copy of the configuration.
+
+        Args:
+            env_seed: seed of the first episode; None = random
+        """
         return MultiUENRPuschEnv(build_multi_ue_config(cfg, seed=env_seed))
 
     # Only used to read the fleet size and the codebooks.

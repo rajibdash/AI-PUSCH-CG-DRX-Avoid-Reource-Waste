@@ -40,6 +40,15 @@ class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
 
         `queue_threshold` is in normalized buffer units: 0.02 x 16000 bytes = 320 bytes,
         so single 128-byte IIoT packets never activate CG.
+
+        Args:
+            queue_threshold: normalized queue level that activates CG
+            ema_alpha: weight of the newest arrival rate in the average
+            hold_steps: decisions for which CG stays on after the queue drained
+            cg_period_slots: CG period in slots while CG is active
+            cg_prbs: PRBs per CG occasion
+            cg_mcs: MCS index of the CG
+            scheduler: codebooks used to encode the actions; None = the defaults
         """
         super().__init__(name="Queue-Threshold", scheduler=scheduler)
         # Rule parameters
@@ -62,7 +71,14 @@ class QueueThresholdHeuristicPolicy(BaseSchedulerPolicy):
     def predict(
         self, observation: np.ndarray, deterministic: bool = True
     ) -> Tuple[np.ndarray, Optional[Dict[str, Any]]]:
-        """Update the arrival EMA, then choose the CG activation and DRX cycle."""
+        """
+        Update the arrival EMA, then choose the CG activation and DRX cycle.
+
+        Args:
+            observation: raw observation of NRPuschCgDrxEnv
+            deterministic: part of the Stable-Baselines3 interface; rule-based policies ignore
+                it
+        """
         obs = np.asarray(observation, dtype=np.float32)
         # Features 0 and 2 of NRPuschCgDrxEnv: buffer occupancy and recent arrival rate
         queue = float(obs[0])

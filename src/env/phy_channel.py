@@ -22,6 +22,7 @@ import numpy as np
 # 3GPP TS 38.214 Table 5.1.3.1-1 (64-QAM table): modulation order Q_m and
 # target code rate R x 1024 for MCS indices 0..28.
 MCS_QM = np.array([2] * 10 + [4] * 7 + [6] * 12, dtype=np.int64)
+# Target code rates of the same table
 MCS_RATE_X1024 = np.array(
     [
         120, 157, 193, 251, 308, 379, 449, 526, 602, 679,
@@ -32,25 +33,42 @@ MCS_RATE_X1024 = np.array(
 )
 # Spectral efficiency in information bits per resource element.
 MCS_SE_TABLE = MCS_QM * MCS_RATE_X1024 / 1024.0
+# Highest valid MCS index (28)
 MAX_MCS_INDEX = len(MCS_SE_TABLE) - 1
 
 RE_PER_PRB_SLOT = 168  # 12 subcarriers x 14 OFDM symbols
 
 # Logistic BLER curve: 50% BLER at (offset + slope * MCS) dB.
 BLER_SNR_OFFSET_DB = -4.0
+# Extra SINR needed per MCS step
 BLER_SNR_SLOPE_DB_PER_MCS = 0.95
+# How fast the BLER falls around the 50% point
 BLER_STEEPNESS_PER_DB = 1.6
+# Limits that keep the BLER away from exactly 0 and 1
 BLER_FLOOR = 1e-5
+# Upper limit of the BLER
 BLER_CEIL = 0.99
 
 
 def usable_re_per_prb(dmrs_overhead_ratio: float = 0.107) -> int:
-    """Data resource elements per PRB per slot after DMRS overhead."""
+    """
+    Data resource elements per PRB per slot after DMRS overhead.
+
+    Args:
+        dmrs_overhead_ratio: share of the resource elements used by DMRS
+    """
     return int(round(RE_PER_PRB_SLOT * (1.0 - dmrs_overhead_ratio)))
 
 
 def compute_tbs_bytes(num_prbs: int, mcs_index: int, re_per_prb: int = 150) -> int:
-    """Transport block size in bytes: floor(N_PRB * N_RE * R * Q_m), byte aligned."""
+    """
+    Transport block size in bytes: floor(N_PRB * N_RE * R * Q_m), byte aligned.
+
+    Args:
+        num_prbs: number of allocated PRBs
+        mcs_index: MCS index, 0 to 28
+        re_per_prb: data resource elements per PRB and slot
+    """
     if num_prbs <= 0:
         return 0
     # Information bits = resource elements x spectral efficiency, rounded down to bytes.
@@ -62,7 +80,14 @@ def compute_tbs_bytes(num_prbs: int, mcs_index: int, re_per_prb: int = 150) -> i
 
 
 def prbs_for_bytes(payload_bytes: int, mcs_index: int, re_per_prb: int = 150) -> int:
-    """Smallest PRB count whose transport block carries `payload_bytes`."""
+    """
+    Smallest PRB count whose transport block carries `payload_bytes`.
+
+    Args:
+        payload_bytes: bytes to be carried
+        mcs_index: MCS index, 0 to 28
+        re_per_prb: data resource elements per PRB and slot
+    """
     if payload_bytes <= 0:
         return 0
     mcs = int(np.clip(mcs_index, 0, MAX_MCS_INDEX))
@@ -76,12 +101,23 @@ def prbs_for_bytes(payload_bytes: int, mcs_index: int, re_per_prb: int = 150) ->
 
 
 def combining_gain_db(num_combined: int, gain_db_per_doubling: float = 3.0) -> float:
-    """Chase-combining SINR gain for `num_combined` copies of a transport block."""
+    """
+    Chase-combining SINR gain for `num_combined` copies of a transport block.
+
+    Args:
+        num_combined: received copies of the block that are combined
+        gain_db_per_doubling: SINR gain in dB for twice the copies
+    """
     return float(gain_db_per_doubling * np.log2(max(1, num_combined)))
 
 
 def required_sinr_db(mcs_index: int) -> float:
-    """SINR at which the given MCS reaches 50% BLER."""
+    """
+    SINR at which the given MCS reaches 50% BLER.
+
+    Args:
+        mcs_index: MCS index, 0 to 28
+    """
     mcs = int(np.clip(mcs_index, 0, MAX_MCS_INDEX))
     return BLER_SNR_OFFSET_DB + BLER_SNR_SLOPE_DB_PER_MCS * mcs
 
@@ -92,7 +128,15 @@ def compute_bler(
     num_combined: int = 1,
     gain_db_per_doubling: float = 3.0,
 ) -> float:
-    """Block error rate from a logistic SINR-to-BLER curve with combining gain."""
+    """
+    Block error rate from a logistic SINR-to-BLER curve with combining gain.
+
+    Args:
+        sinr_db: SINR in dB
+        mcs_index: MCS index, 0 to 28
+        num_combined: received copies of the block that are combined
+        gain_db_per_doubling: SINR gain in dB for twice the copies
+    """
     # Repetitions and retransmissions raise the effective SINR.
     effective = sinr_db + combining_gain_db(num_combined, gain_db_per_doubling)
     # Distance in dB from the 50% BLER point, scaled by the steepness of the curve.
@@ -103,7 +147,14 @@ def compute_bler(
 
 
 def select_mcs(sinr_db: float, target_bler: float = 0.1, num_combined: int = 1) -> int:
-    """Link adaptation: highest MCS whose predicted BLER is at most `target_bler`."""
+    """
+    Link adaptation: highest MCS whose predicted BLER is at most `target_bler`.
+
+    Args:
+        sinr_db: SINR in dB
+        target_bler: highest accepted block error rate
+        num_combined: received copies of the block that are combined
+    """
     target = float(np.clip(target_bler, BLER_FLOOR, BLER_CEIL))
     # Invert the logistic BLER curve: SINR above the 50% point needed for the target.
     margin_db = np.log((1.0 - target) / target) / BLER_STEEPNESS_PER_DB
@@ -120,8 +171,8 @@ class ChannelConfig:
     rician_k_db: Optional[float] = 6.0     # Rician K-factor; None -> Rayleigh fading
     ar1_rho: float = 0.97                  # Slot-to-slot fading correlation
     power_limited_prbs: int = 32           # Allocation at which the UE reaches max power
-    min_sinr_db: float = -10.0
-    max_sinr_db: float = 40.0
+    min_sinr_db: float = -10.0             # Lower limit in deep fades
+    max_sinr_db: float = 40.0              # Upper limit of the receiver
 
 
 class UplinkChannel:
@@ -137,7 +188,13 @@ class UplinkChannel:
     def __init__(
         self, config: Optional[ChannelConfig] = None, rng: Optional[np.random.Generator] = None
     ) -> None:
-        """Split unit channel power between line-of-sight and scatter by the K-factor."""
+        """
+        Split unit channel power between line-of-sight and scatter by the K-factor.
+
+        Args:
+            config: channel parameters; None = the defaults
+            rng: random generator; None keeps or creates a private one
+        """
         self.cfg = config or ChannelConfig()
         self.rng = rng if rng is not None else np.random.default_rng()
         # K = 0 means no line of sight, i.e. Rayleigh fading.
@@ -164,7 +221,12 @@ class UplinkChannel:
         self.fading_db = float(10.0 * np.log10(max(abs(h) ** 2, 1e-6)))
 
     def reset(self, rng: Optional[np.random.Generator] = None) -> None:
-        """Draw a new independent fading state."""
+        """
+        Draw a new independent fading state.
+
+        Args:
+            rng: random generator; None keeps or creates a private one
+        """
         if rng is not None:
             self.rng = rng
         self._scatter = self._draw_scatter()
@@ -202,8 +264,8 @@ class PowerModelConfig:
     ue_pa_factor: float = 2.5              # PA power drawn per mW radiated
     ue_tx_power_dbm: float = 23.0          # Maximum radiated PUSCH power
     ue_rx_pdcch_mw: float = 120.0          # PDCCH monitoring / DRX on-duration
-    ue_light_sleep_mw: float = 15.0
-    ue_deep_sleep_mw: float = 1.5
+    ue_light_sleep_mw: float = 15.0        # Short sleep, fast wake-up
+    ue_deep_sleep_mw: float = 1.5          # Long sleep, costs wake-up energy
     ue_wake_transition_mj: float = 0.35    # DEEP_SLEEP -> awake transition energy
     gnb_active_w: float = 180.0            # Cell active (PUSCH RX / blind CG detection)
     gnb_per_prb_w: float = 0.25            # PRB-proportional baseband processing
@@ -213,7 +275,12 @@ class PowerModelConfig:
     gnb_tx_power_share: float = 0.8
 
     def ue_tx_mw_at(self, tx_power_dbm: float) -> float:
-        """UE power draw in a PUSCH slot: P_base,TX + alpha_PA * P_tx."""
+        """
+        UE power draw in a PUSCH slot: P_base,TX + alpha_PA * P_tx.
+
+        Args:
+            tx_power_dbm: radiated power in dBm
+        """
         return self.ue_tx_base_mw + self.ue_pa_factor * 10.0 ** (tx_power_dbm / 10.0)
 
     @property
@@ -222,7 +289,13 @@ class PowerModelConfig:
         return self.ue_tx_mw_at(self.ue_tx_power_dbm)
 
     def ue_state_power_mw(self, state: str, tx_power_dbm: Optional[float] = None) -> float:
-        """UE power draw in a state; TX assumes maximum power unless one is given."""
+        """
+        UE power draw in a state; TX assumes maximum power unless one is given.
+
+        Args:
+            state: "TX", "ACTIVE", "LIGHT_SLEEP" or "DEEP_SLEEP"
+            tx_power_dbm: radiated power in dBm
+        """
         if state == "TX":
             return self.ue_tx_mw if tx_power_dbm is None else self.ue_tx_mw_at(tx_power_dbm)
         if state == "ACTIVE":
@@ -234,7 +307,14 @@ class PowerModelConfig:
     def ue_slot_energy_mj(
         self, state: str, slot_duration_ms: float, tx_power_dbm: Optional[float] = None
     ) -> float:
-        """UE energy for one slot in the given power state (mW x ms = uJ)."""
+        """
+        UE energy for one slot in the given power state (mW x ms = uJ).
+
+        Args:
+            state: "TX", "ACTIVE", "LIGHT_SLEEP" or "DEEP_SLEEP"
+            slot_duration_ms: slot length in ms
+            tx_power_dbm: radiated power in dBm
+        """
         return self.ue_state_power_mw(state, tx_power_dbm) * slot_duration_ms / 1000.0
 
     def gnb_slot_energy_mj(
@@ -244,7 +324,15 @@ class PowerModelConfig:
         processed_prbs: float,
         slot_duration_ms: float,
     ) -> float:
-        """gNB energy for one slot (W x ms = mJ)."""
+        """
+        gNB energy for one slot (W x ms = mJ).
+
+        Args:
+            tx_active: True if the transmitter is awake
+            rx_active: True if the receiver is awake
+            processed_prbs: PRBs received in the slot
+            slot_duration_ms: slot length in ms
+        """
         # Start from the sleep power, then add the share of each direction that is awake.
         awake_w = self.gnb_active_w - self.gnb_micro_sleep_w
         power_w = self.gnb_micro_sleep_w
@@ -257,9 +345,20 @@ class PowerModelConfig:
         return power_w * slot_duration_ms
 
     def ue_max_slot_energy_mj(self, slot_duration_ms: float) -> float:
-        """Largest UE energy per slot, used to normalize rewards."""
+        """
+        Largest UE energy per slot, used to normalize rewards.
+
+        Args:
+            slot_duration_ms: slot length in ms
+        """
         return self.ue_tx_mw * slot_duration_ms / 1000.0
 
     def gnb_max_slot_energy_mj(self, total_prbs: int, slot_duration_ms: float) -> float:
-        """Largest gNB energy per slot, used to normalize rewards."""
+        """
+        Largest gNB energy per slot, used to normalize rewards.
+
+        Args:
+            total_prbs: carrier size in PRBs
+            slot_duration_ms: slot length in ms
+        """
         return (self.gnb_active_w + self.gnb_per_prb_w * total_prbs) * slot_duration_ms

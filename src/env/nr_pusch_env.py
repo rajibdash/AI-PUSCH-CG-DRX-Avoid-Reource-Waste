@@ -40,7 +40,9 @@ from src.utils.metrics import EpisodeMetricsTracker
 
 # SINR range mapped to [0, 1] in observations: -5 dB to -5 + 35 = 30 dB.
 SINR_OBS_MIN_DB = -5.0
+# Width of that range in dB
 SINR_OBS_RANGE_DB = 35.0
+# Number of observation features; the class docstring lists them
 OBS_DIM = 15
 
 
@@ -49,15 +51,15 @@ class RewardWeights:
     """Multi-objective reward weights."""
 
     # Benefit
-    w_throughput: float = 1.0
+    w_throughput: float = 1.0              # Delivered bytes
     # Costs: QoS, energy, CG waste and signaling
-    w_latency: float = 1.5
-    w_drop: float = 5.0
-    w_ue_energy: float = 0.8
-    w_gnb_energy: float = 0.4
-    w_cg_idle: float = 0.6
-    w_prb_waste: float = 0.7
-    w_signaling: float = 0.15
+    w_latency: float = 1.5                 # Packet delay relative to the delay budget
+    w_drop: float = 5.0                    # Share of dropped packets
+    w_ue_energy: float = 0.8               # Energy of the UE
+    w_gnb_energy: float = 0.4              # Energy of the gNB
+    w_cg_idle: float = 0.6                 # Empty CG occasions
+    w_prb_waste: float = 0.7               # Reserved CG PRBs without payload
+    w_signaling: float = 0.15              # DCIs on the PDCCH
 
 
 @dataclass
@@ -67,23 +69,25 @@ class EnvConfig:
     episode_slots: int = 2000              # 2000 slots * 0.5 ms = 1.0 second per episode
     decision_interval_slots: int = 20      # Slow-loop decision period W (10 ms)
     traffic_profile: str = "xr"            # "xr", "iiot", or "mmpp"
+    # Changes to the defaults of the traffic model
     traffic_params: Dict[str, Any] = field(default_factory=dict)
 
-    channel: ChannelConfig = field(default_factory=ChannelConfig)
+    channel: ChannelConfig = field(default_factory=ChannelConfig)  # Uplink fading channel
+    # Codebooks, timers and procedures
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
-    power: PowerModelConfig = field(default_factory=PowerModelConfig)
-    reward_weights: RewardWeights = field(default_factory=RewardWeights)
+    power: PowerModelConfig = field(default_factory=PowerModelConfig)  # Power model of UE and gNB
+    reward_weights: RewardWeights = field(default_factory=RewardWeights)  # Objective of the agent
 
     cell_dtx_control: bool = True          # False keeps the gNB transmitter on (ablation)
     cell_drx_control: bool = True          # False keeps the gNB receiver on (ablation)
     default_cell_cycle_slots: int = 16     # Cell DTX/DRX cycle used when UE DRX is disabled
 
     # Observation / reward normalization
-    buffer_norm_bytes: float = 16000.0
+    buffer_norm_bytes: float = 16000.0     # Queued bytes mapped to 1.0
     arrival_window_slots: int = 100        # 50 ms of arrival history
     arrival_norm_bytes: float = 8000.0     # Bytes per arrival window mapped to 1.0
-    throughput_norm_bytes: float = 4000.0
-    forecast_bytes_norm: float = 8000.0
+    throughput_norm_bytes: float = 4000.0  # Delivered bytes per window mapped to 1.0
+    forecast_bytes_norm: float = 8000.0    # Forecast bytes mapped to 1.0
 
 
 class UeTelemetry:
@@ -111,7 +115,13 @@ class UeTelemetry:
         self._sinr_initialized = False
 
     def record_slot(self, arrived_bytes: float, sinr_db: float) -> None:
-        """Update the arrival history and SINR average with one slot."""
+        """
+        Update the arrival history and SINR average with one slot.
+
+        Args:
+            arrived_bytes: bytes that arrived in the slot
+            sinr_db: SINR in dB
+        """
         self._bytes.append(float(arrived_bytes))
         self.sinr_db = float(sinr_db)
         # Start the average at the first sample instead of ramping up from 0 dB.
@@ -122,7 +132,14 @@ class UeTelemetry:
             self._sinr_initialized = True
 
     def record_window(self, tb_transmissions: float, harq_nacks: float, arrived_bytes: float) -> None:
-        """Update the NACK-rate and arrival-volume averages with one decision window."""
+        """
+        Update the NACK-rate and arrival-volume averages with one decision window.
+
+        Args:
+            tb_transmissions: transport blocks sent in the window
+            harq_nacks: blocks that were not decoded
+            arrived_bytes: bytes that arrived in the window
+        """
         # Without transmissions there is no new HARQ feedback, so keep the old rate.
         if tb_transmissions > 0:
             self.nack_rate += 0.3 * (harq_nacks / tb_transmissions - self.nack_rate)
@@ -140,6 +157,11 @@ class UeTelemetry:
             return 0.0
         return float(sum(1 for b in self._bytes if b > 0) / len(self._bytes))
 
+    def arrival_slots(self, next_slot: int) -> np.ndarray:
+        """Slots of the recent arrivals; `next_slot` is the slot after the last record."""
+        first = next_slot - len(self._bytes)
+        return np.array([first + i for i, b in enumerate(self._bytes) if b > 0], dtype=np.int64)
+
     @property
     def burstiness(self) -> float:
         """Squared coefficient of variation of inter-arrival times, mapped to [0, 1)."""
@@ -153,7 +175,12 @@ class UeTelemetry:
         return cv2 / (1.0 + cv2)
 
     def heuristic_forecast(self, horizon_slots: int) -> Tuple[float, float, float]:
-        """History-based stand-in for the neural forecaster: (p_next, p_horizon, bytes)."""
+        """
+        History-based stand-in for the neural forecaster: (p_next, p_horizon, bytes).
+
+        Args:
+            horizon_slots: length of the forecast in slots
+        """
         p_slot = self.arrival_prob_per_slot
         # Probability of at least one arrival, assuming independent slots.
         p_horizon = 1.0 - (1.0 - p_slot) ** horizon_slots
@@ -162,7 +189,12 @@ class UeTelemetry:
 
 
 def sinr_to_obs(sinr_db: float) -> float:
-    """Map SINR from [-5, 30] dB to [0, 1]."""
+    """
+    Map SINR from [-5, 30] dB to [0, 1].
+
+    Args:
+        sinr_db: SINR in dB
+    """
     return float(np.clip((sinr_db - SINR_OBS_MIN_DB) / SINR_OBS_RANGE_DB, 0.0, 1.0))
 
 
@@ -171,14 +203,26 @@ _CELL_KEYS = COUNTER_KEYS + ("gnb_energy_mj",)
 
 
 def _new_window_totals(keys: Tuple[str, ...]) -> Dict[str, Any]:
-    """Return zeroed totals for one decision window."""
+    """
+    Return zeroed totals for one decision window.
+
+    Args:
+        keys: counters to create
+    """
     totals: Dict[str, Any] = dict.fromkeys(keys, 0.0)
     totals["completed_packet_delays_slots"] = []
     return totals
 
 
 def _accumulate(total: Dict[str, Any], stats: Dict[str, Any], keys: Tuple[str, ...]) -> None:
-    """Add one slot of statistics to the window totals."""
+    """
+    Add one slot of statistics to the window totals.
+
+    Args:
+        total: window totals; updated in place
+        stats: statistics of one slot
+        keys: counters to add
+    """
     for key in keys:
         total[key] += stats[key]
     total["completed_packet_delays_slots"].extend(stats["completed_packet_delays_slots"])
@@ -188,13 +232,13 @@ def _accumulate(total: Dict[str, Any], stats: Dict[str, Any], keys: Tuple[str, .
 class WindowResult:
     """Aggregated outcome of one decision window."""
 
-    slots: int
-    cell: Dict[str, Any]
-    per_ue: List[Dict[str, Any]]
+    slots: int                             # Number of simulated slots
+    cell: Dict[str, Any]                   # Totals of the cell
+    per_ue: List[Dict[str, Any]]           # Totals of each UE
     slot_arrived_bytes: List[List[float]]  # [ue][slot]
     slot_buffer_bytes: List[List[float]]   # [ue][slot]
-    cell_tx_active_slots: int
-    cell_rx_active_slots: int
+    cell_tx_active_slots: int              # Slots with the gNB transmitter awake
+    cell_rx_active_slots: int              # Slots with the gNB receiver awake
 
 
 class CellSimulator:
@@ -212,7 +256,17 @@ class CellSimulator:
         priority_weights: Optional[Sequence[float]] = None,
         arrival_window_slots: int = 100,
     ) -> None:
-        """Create the MAC entity, traffic sources, channels and KPI trackers."""
+        """
+        Create the MAC entity, traffic sources, channels and KPI trackers.
+
+        Args:
+            scheduler: carrier, timers and codebooks
+            power: power model of UE and gNB
+            traffic_specs: (profile, parameters) of each UE
+            channel_configs: channel parameters of each UE
+            priority_weights: one weight per UE; None = equal priority
+            arrival_window_slots: length of the arrival history
+        """
         if len(traffic_specs) != len(channel_configs):
             raise ValueError("traffic_specs and channel_configs must have one entry per UE")
         self.scheduler = scheduler
@@ -265,7 +319,12 @@ class CellSimulator:
             self.telemetry[i].record_slot(0.0, self.channels[i].sinr_db())
 
     def pdb_slots(self, ue_id: int) -> float:
-        """Packet Delay Budget of the traffic of a UE, in slots."""
+        """
+        Packet Delay Budget of the traffic of a UE, in slots.
+
+        Args:
+            ue_id: index of the UE
+        """
         return max(1.0, self.traffic[ue_id].pdb_ms / self.scheduler.slot_duration_ms)
 
     def run_window(self, num_slots: int) -> WindowResult:
@@ -369,6 +428,12 @@ class NRPuschCgDrxEnv(gym.Env):
 
         `traffic_overrides` take precedence over `config.traffic_params`, and `seed`
         applies to the first `reset()` that does not pass its own.
+
+        Args:
+            config: environment settings; None = the defaults
+            traffic_overrides: traffic parameters that replace the configured ones
+            seed: random seed; None = not reproducible
+            render_mode: "ansi" enables render(); None disables it
         """
         super().__init__()
         self.cfg = config or EnvConfig()
@@ -418,7 +483,13 @@ class NRPuschCgDrxEnv(gym.Env):
         seed: Optional[int] = None,
         options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """Start a new episode and return the initial observation."""
+        """
+        Start a new episode and return the initial observation.
+
+        Args:
+            seed: random seed; None = not reproducible
+            options: unused; part of the Gymnasium interface
+        """
         # Use the constructor seed once. Later resets continue the random stream, so training
         # episodes differ from each other.
         if seed is None and self._initial_seed is not None:
@@ -447,7 +518,12 @@ class NRPuschCgDrxEnv(gym.Env):
         }
 
     def _apply_action(self, action: np.ndarray) -> None:
-        """Configure CG, UE C-DRX, Cell DTX and Cell DRX for the next decision window."""
+        """
+        Configure CG, UE C-DRX, Cell DTX and Cell DRX for the next decision window.
+
+        Args:
+            action: one index per action dimension
+        """
         params = self.decode_action(action)
         # A period of 0 deactivates CG; the UE then relies on Dynamic Grants.
         if params["cg_period_slots"] > 0:
@@ -505,7 +581,12 @@ class NRPuschCgDrxEnv(gym.Env):
         return self._get_obs(), reward, terminated, truncated, info
 
     def _compute_reward(self, window: WindowResult) -> Tuple[float, Dict[str, float]]:
-        """Multi-objective reward balancing throughput, QoS latency, energy, and CG waste."""
+        """
+        Multi-objective reward balancing throughput, QoS latency, energy, and CG waste.
+
+        Args:
+            window: aggregated results of the simulated decision window
+        """
         cfg = self.cfg
         w = cfg.reward_weights
         rec = window.cell
@@ -633,7 +714,12 @@ class ForecasterAugmentedEnv(gym.Wrapper):
         return self._augment_obs(obs), info
 
     def step(self, action: np.ndarray) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
-        """Step the environment and feed every simulated slot to the forecaster."""
+        """
+        Step the environment and feed every simulated slot to the forecaster.
+
+        Args:
+            action: one index per action dimension
+        """
         obs, reward, terminated, truncated, info = self.env.step(action)
         # One step covers many slots, but the forecaster was trained on single slots.
         for arrived, buffered in zip(info["slot_arrived_bytes"], info["slot_buffer_bytes"]):
@@ -656,7 +742,14 @@ def make_env(
     forecaster: Optional[Any] = None,
     seed: Optional[int] = None,
 ) -> gym.Env:
-    """Create the environment; each one gets its own forecaster history."""
+    """
+    Create the environment; each one gets its own forecaster history.
+
+    Args:
+        env_cfg: configuration of the single-UE environment
+        forecaster: trained traffic predictor; None = history-based forecast features
+        seed: random seed; None = not reproducible
+    """
     # spawn() shares the trained weights but not the arrival history.
     env = NRPuschCgDrxEnv(env_cfg, seed=seed)
     return env if forecaster is None else ForecasterAugmentedEnv(env, forecaster.spawn())

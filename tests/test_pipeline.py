@@ -37,6 +37,7 @@ ppo_multi_ue: {total_timesteps: 64, n_envs: 2, n_steps: 16, batch_size: 16, net_
 
 
 def _run(monkeypatch, module, *argv) -> None:
+    """Run the main() function of a script with the given arguments."""
     # Call main() as if the script was started from the command line.
     monkeypatch.setattr(sys, "argv", ["prog", *map(str, argv)])
     module.main()
@@ -44,6 +45,7 @@ def _run(monkeypatch, module, *argv) -> None:
 
 @pytest.fixture
 def small_config(tmp_path):
+    """Write a YAML file with minimal training settings."""
     path = tmp_path / "small.yaml"
     path.write_text(SMALL)
     return path
@@ -51,6 +53,7 @@ def small_config(tmp_path):
 
 @pytest.mark.parametrize("arch", ["gru", "tcn"])
 def test_predictor_learns_periodic_arrivals(arch: str, tmp_path) -> None:
+    """The predictor finds the next arrival of periodic traffic."""
     import torch
 
     torch.manual_seed(0)
@@ -72,6 +75,7 @@ def test_predictor_learns_periodic_arrivals(arch: str, tmp_path) -> None:
 
 
 def test_forecaster_histories_are_independent() -> None:
+    """Environments share the model but not the history."""
     service = TrafficForecasterService(PredictorConfig(hidden_dim=8))
     # Shared weights, but an arrival seen by one must not reach the other.
     first, second = service.spawn(), service.spawn()
@@ -82,6 +86,7 @@ def test_forecaster_histories_are_independent() -> None:
 
 
 def test_forecaster_wrapper_observes_every_slot() -> None:
+    """The wrapper passes every simulated slot to the predictor."""
     service = TrafficForecasterService(PredictorConfig(hidden_dim=8))
     env = ForecasterAugmentedEnv(NRPuschCgDrxEnv(EnvConfig(episode_slots=200)), service)
     env.reset(seed=0)
@@ -92,12 +97,14 @@ def test_forecaster_wrapper_observes_every_slot() -> None:
 
 
 def test_per_ue_view_matches_the_original_environment() -> None:
+    """The per-UE view changes the presentation, not the simulation."""
     from stable_baselines3.common.vec_env import DummyVecEnv
 
     from src.env.multi_ue_env import MultiUEEnvConfig, MultiUENRPuschEnv
     from src.models.per_ue_ppo import PerUEVecEnv
 
     def make() -> MultiUENRPuschEnv:
+        """Create a short environment with a fixed seed."""
         return MultiUENRPuschEnv(MultiUEEnvConfig(episode_slots=60, seed=5))
 
     env, view = make(), PerUEVecEnv(DummyVecEnv([make]))
@@ -124,12 +131,14 @@ def test_per_ue_view_matches_the_original_environment() -> None:
 
 
 def test_unknown_ppo_setting_is_rejected() -> None:
+    """Misspelled PPO settings raise an error."""
     # A misspelled setting must not be silently ignored.
     with pytest.raises(ValueError, match="Unknown PPO"):
         resolve_ppo_config({"learning_rat": 1e-3})
 
 
 def test_single_ue_pipeline(monkeypatch, tmp_path, small_config) -> None:
+    """Train, benchmark, reload and plot the single-UE agent."""
     # Predictor, baselines, PPO training and evaluation in one run
     _run(
         monkeypatch, train_ppo,
@@ -152,6 +161,7 @@ def test_single_ue_pipeline(monkeypatch, tmp_path, small_config) -> None:
 
 
 def test_multi_ue_pipeline(monkeypatch, tmp_path, small_config) -> None:
+    """Train, benchmark and plot the multi-UE agent."""
     # Baselines, PPO training in subprocesses, evaluation and figures
     _run(monkeypatch, train_multi_ue, "--config", small_config, "--output-dir", tmp_path)
     results_path = tmp_path / "multi_ue_benchmark_results.json"
@@ -162,6 +172,7 @@ def test_multi_ue_pipeline(monkeypatch, tmp_path, small_config) -> None:
 
 
 def test_cdf_and_trace_figures(tmp_path) -> None:
+    """The latency CDF and the slot trace are drawn."""
     from src.baselines import get_readme_baselines
 
     # The first window (slots 0-19) is recorded but not plotted.

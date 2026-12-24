@@ -46,7 +46,13 @@ def split_observation(obs: np.ndarray) -> np.ndarray:
 
 
 def join_actions(actions: np.ndarray, num_ues: int) -> np.ndarray:
-    """Combine the actions of K + 1 agents into the flat action of the environment."""
+    """
+    Combine the actions of K + 1 agents into the flat action of the environment.
+
+    Args:
+        actions: one row of action indices per agent
+        num_ues: number of UEs in the cell
+    """
     rows = np.asarray(actions).reshape(-1, num_ues + 1, UE_HEADS + CELL_HEADS)
     # All agents share one action space: UEs ignore the cell heads and vice versa.
     ue_part = rows[:, :num_ues, :UE_HEADS].reshape(len(rows), -1)
@@ -57,7 +63,12 @@ class PerUEVecEnv(VecEnvWrapper):
     """Present N multi-UE environments with K UEs as N * (K + 1) single-agent ones."""
 
     def __init__(self, venv: VecEnv) -> None:
-        """Derive the agent spaces from those of the wrapped environments."""
+        """
+        Derive the agent spaces from those of the wrapped environments.
+
+        Args:
+            venv: vectorized multi-UE environments
+        """
         super().__init__(venv)
         nvec = venv.action_space.nvec
         self.num_ues = (len(nvec) - CELL_HEADS) // UE_HEADS
@@ -108,6 +119,12 @@ class PerUEAgent:
         self.num_ues = num_ues
 
     def predict(self, obs: np.ndarray, deterministic: bool = True) -> Tuple[np.ndarray, Optional[Any]]:
-        """Query the shared network once per agent and combine the actions."""
+        """
+        Query the shared network once per agent and combine the actions.
+
+        Args:
+            obs: raw observation of the environment
+            deterministic: True selects the most likely actions
+        """
         actions, _ = self.model.predict(split_observation(obs), deterministic=deterministic)
         return join_actions(actions, self.num_ues)[0], None

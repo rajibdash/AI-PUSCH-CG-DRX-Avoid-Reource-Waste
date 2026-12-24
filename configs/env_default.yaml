@@ -50,6 +50,11 @@ scheduler:                           # SchedulerConfig
   dg_max_prbs: 48
   dg_target_bler: 0.1
   pdb_discard_factor: 1.0            # Drop packets older than factor x PDB
+  # Optional procedures; multi_ue.scheduler enables them for the multi-UE cell
+  cg_retx_by_dg: false
+  cg_sr_delay_slots: 0
+  cg_align_to_arrivals: false
+  cell_dtx_backlog_hold: false
 
 power:                               # PowerModelConfig (README section 4.2)
   ue_tx_base_mw: 250.0
@@ -75,7 +80,13 @@ reward_weights:                      # RewardWeights (single UE)
   w_signaling: 0.15
 
 multi_ue:                            # MultiUEEnvConfig; other settings are shared with the above
-  cg_prb_choices: [0, 4, 8, 16, 24, 36, 48]   # Replaces scheduler.cg_prb_choices
+  scheduler:                         # Replaces these values of the scheduler section
+    cg_period_choices: [0, 2, 4, 8, 10, 16, 32]   # 10 slots = 5 ms, the IIoT cycle
+    cg_prb_choices: [0, 4, 8, 16, 24, 36, 48]     # 0 PRBs must exist: it disables CG
+    cg_retx_by_dg: true              # Resend a failed CG block with a Dynamic Grant
+    cg_sr_delay_slots: 4             # Longest wait for CG before an SR; 0 = one period
+    cg_align_to_arrivals: true       # Start CG occasions when packets usually arrive
+    cell_dtx_backlog_hold: true      # Keep serving a UE outside Cell DTX until it is empty
   cell_dtx_period_choices: [0, 8, 16, 32]
   cell_dtx_on_ratio: 0.25
   cell_drx_period_choices: [0, 8, 16, 32]

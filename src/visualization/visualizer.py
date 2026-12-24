@@ -31,6 +31,11 @@ def plot_latency_cdf(
 
     Packets dropped at their delay budget never complete and are not part of the
     CDF, so read it together with the packet drop rate.
+
+    Args:
+        delays_ms: packet delays per policy
+        pdb_ms: delay budget, drawn as a vertical line
+        output_path: path of the PNG file to write
     """
     fig, ax = plt.subplots(figsize=(8.0, 4.8))
     for name, values in delays_ms.items():
@@ -54,7 +59,15 @@ def plot_latency_cdf(
 
 
 def record_trace(env: Any, policy: Any, num_slots: int = 200, seed: int = 0) -> List[Dict[str, Any]]:
-    """Roll out `policy` on `env` and return the last `num_slots` slot records (100 ms)."""
+    """
+    Roll out `policy` on `env` and return the last `num_slots` slot records (100 ms).
+
+    Args:
+        env: single-UE or multi-UE environment
+        policy: object with a predict() method
+        num_slots: slots to return
+        seed: seed of the episode
+    """
     sim = env.unwrapped.sim
     obs, _ = env.reset(seed=seed)
     if hasattr(policy, "reset"):
@@ -80,7 +93,16 @@ def plot_slot_trace(
     ue_id: int = 0,
     title: str = "",
 ) -> Path:
-    """Gantt chart of arrivals, CG occasions, PUSCH, UE power state and the cell state."""
+    """
+    Gantt chart of arrivals, CG occasions, PUSCH, UE power state and the cell state.
+
+    Args:
+        trace: output of record_trace()
+        output_path: path of the PNG file to write
+        slot_duration_ms: slot length in ms
+        ue_id: UE to draw
+        title: figure title; empty = a default title
+    """
     # Time axis in ms, starting at 0
     t0 = trace[0]["slot"] * slot_duration_ms
     times = [row["slot"] * slot_duration_ms - t0 for row in trace]
@@ -88,7 +110,15 @@ def plot_slot_trace(
     fig, ax = plt.subplots(figsize=(12.0, 4.2))
 
     def draw(row: int, selected: Sequence[bool], color: str, label: str) -> None:
-        """Draw one bar per selected slot in the given row."""
+        """
+        Draw one bar per selected slot in the given row.
+
+        Args:
+            row: vertical position
+            selected: True for every slot to draw
+            color: bar color
+            label: legend entry; a leading underscore hides it
+        """
         spans = [(t, slot_duration_ms) for t, on in zip(times, selected) if on]
         if spans:
             ax.broken_barh(spans, (row - 0.35, 0.7), facecolors=color, label=label)

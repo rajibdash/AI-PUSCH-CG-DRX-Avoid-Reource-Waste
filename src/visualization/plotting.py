@@ -56,6 +56,7 @@ POLICY_LABELS = {
     "PPO+GRU": "PPO + GRU\n(Ours)",
     "PPO+TCN": "PPO + TCN\n(Ours)",
 }
+# Order of the policies on the x-axis
 POLICY_ORDER = list(POLICY_LABELS)
 
 # One fixed color per policy in all figures
@@ -75,7 +76,12 @@ POLICY_COLORS = {
 
 
 def _ordered_policies(results: Dict[str, dict]) -> List[str]:
-    """Known policies in display order, followed by any others."""
+    """
+    Known policies in display order, followed by any others.
+
+    Args:
+        results: KPIs per policy, as written by the benchmark script
+    """
     ordered = [p for p in POLICY_ORDER if p in results]
     extras = [p for p in results if p not in ordered]
     return ordered + extras
@@ -91,6 +97,10 @@ def plot_cg_waste_breakdown(
       2. Idle CG Occasion Waste (empty grants + padding BSR)
       3. Partial Padding Waste (under-filled TBS)
       4. Repetition Waste (redundant blind HARQ copies)
+
+    Args:
+        results: KPIs per policy, as written by the benchmark script
+        output_path: path of the PNG file to write
     """
     policies = _ordered_policies(results)
     labels = [POLICY_LABELS.get(p, p) for p in policies]
@@ -172,6 +182,10 @@ def plot_latency_energy_pareto(
     2-panel figure:
       Left: P99 Packet Latency vs. UE Energy per MB (Pareto trade-off scatter).
       Right: Combined UE + gNB Energy per MB bar comparison with sleep ratios.
+
+    Args:
+        results: KPIs per policy, as written by the benchmark script
+        output_path: path of the PNG file to write
     """
     policies = _ordered_policies(results)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(17.0, 5.2))
@@ -254,6 +268,10 @@ def plot_multi_kpi_summary(
       (b) CG Occasion Idle Ratio (%) & PRB Waste Ratio (%)
       (c) Effective Spectral Efficiency (bits / PRB) & Reliability (%)
       (d) Episode Mean Reward
+
+    Args:
+        results: KPIs per policy, as written by the benchmark script
+        output_path: path of the PNG file to write
     """
     policies = _ordered_policies(results)
     labels = [POLICY_LABELS.get(p, p) for p in policies]
@@ -342,6 +360,10 @@ def generate_all_plots(
     """
     Load benchmark JSON results and render all three comparison figures, by default
     into a ``figures`` directory next to the JSON file.
+
+    Args:
+        results_json_path: JSON file of the single-UE benchmark
+        output_dir: directory for the PNG files; None = figures/ next to the JSON
     """
     results_path = Path(results_json_path)
     out_dir = Path(output_dir) if output_dir is not None else results_path.parent / "figures"

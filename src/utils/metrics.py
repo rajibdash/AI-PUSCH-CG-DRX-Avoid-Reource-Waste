@@ -22,54 +22,66 @@ import numpy as np
 
 # Additive counters copied from NRMacScheduler.step_slot() statistics.
 _SUM_KEYS = (
-    "arrived_bytes",
-    "arrived_packets",
-    "cg_occasions_total",
-    "cg_occasions_idle",
-    "cg_occasions_skipped",
-    "cg_occasions_padding_bsr",
-    "cg_occasions_used",
-    "cg_occasions_suppressed",
-    "cg_occasions_underprovisioned",
-    "cg_collisions",
-    "cg_prbs_requested",
-    "cg_prbs_collided",
-    "cg_prbs_allocated",
-    "cg_prbs_utilized",
-    "cg_prbs_wasted_idle",
-    "cg_prbs_wasted_partial",
-    "cg_prbs_wasted_rep",
-    "cg_tbs_bytes_reserved",
-    "cg_payload_bytes",
-    "dg_prbs_allocated",
-    "dg_grants",
-    "dg_payload_bytes",
-    "sr_count",
-    "pdcch_dci_count",
-    "payload_bytes_transmitted",
-    "delivered_bytes",
-    "padding_bytes_transmitted",
-    "header_bytes_transmitted",
-    "tb_transmissions",
-    "harq_nacks",
-    "completed_packets",
-    "late_packets",
-    "dropped_packets",
-    "ue_tx_slots",
-    "ue_awake_slots",
-    "ue_deep_wakeups",
-    "ue_energy_mj",
-    "gnb_energy_mj",
+    "arrived_bytes",                    # New data
+    "arrived_packets",                  # New packets
+    "cg_occasions_total",               # CG occasions that reserved PRBs
+    "cg_occasions_idle",                # ... of these without payload
+    "cg_occasions_skipped",             # ... idle and not transmitted
+    "cg_occasions_padding_bsr",         # ... idle, sent as padding
+    "cg_occasions_used",                # ... with payload
+    "cg_occasions_suppressed",          # Lost because the gNB receiver slept
+    "cg_occasions_underprovisioned",    # Too small for the waiting data
+    "cg_collisions",                    # Occasions that got fewer PRBs than configured
+    "cg_prbs_requested",                # PRBs configured for the occasions
+    "cg_prbs_collided",                 # PRBs missing on a full carrier
+    "cg_prbs_allocated",                # PRBs reserved, all repetitions included
+    "cg_prbs_utilized",                 # ... carrying payload
+    "cg_prbs_wasted_idle",              # ... lost in idle occasions
+    "cg_prbs_wasted_partial",           # ... lost to padding
+    "cg_prbs_wasted_rep",               # ... used by repetitions
+    "cg_tbs_bytes_reserved",            # Capacity of the reserved PRBs
+    "cg_payload_bytes",                 # Payload sent on CG
+    "dg_prbs_allocated",                # PRBs of Dynamic Grants
+    "dg_grants",                        # Dynamic Grants
+    "dg_payload_bytes",                 # Payload sent on Dynamic Grants
+    "sr_count",                         # Scheduling Requests
+    "pdcch_dci_count",                  # DCIs for grants and reconfigurations
+    "payload_bytes_transmitted",        # Payload sent, with retransmissions
+    "delivered_bytes",                  # Payload decoded by the gNB
+    "padding_bytes_transmitted",        # Padding sent
+    "header_bytes_transmitted",         # MAC headers sent
+    "tb_transmissions",                 # Transport blocks sent
+    "harq_nacks",                       # ... not decoded
+    "completed_packets",                # Packets fully delivered
+    "late_packets",                     # ... after their delay budget
+    "dropped_packets",                  # Packets discarded as expired
+    "ue_tx_slots",                      # Slots in which the UE transmits
+    "ue_awake_slots",                   # Slots in which the UE is awake
+    "ue_deep_wakeups",                  # Wake-ups from deep sleep
+    "ue_energy_mj",                     # UE energy
+    "gnb_energy_mj",                    # gNB energy
 )
 
 
 def cg_idle_ratio(idle_occasions: float, total_occasions: float) -> float:
-    """eta_idle: fraction of CG occasions that carried no user payload."""
+    """
+    eta_idle: fraction of CG occasions that carried no user payload.
+
+    Args:
+        idle_occasions: occasions without payload
+        total_occasions: all occasions
+    """
     return float(idle_occasions / total_occasions) if total_occasions > 0 else 0.0
 
 
 def prb_utilization_efficiency(payload_bytes: float, reserved_tbs_bytes: float) -> float:
-    """eta_PRB: payload bytes sent on CG over the transport-block capacity reserved."""
+    """
+    eta_PRB: payload bytes sent on CG over the transport-block capacity reserved.
+
+    Args:
+        payload_bytes: payload sent on CG
+        reserved_tbs_bytes: capacity reserved for CG
+    """
     return float(payload_bytes / reserved_tbs_bytes) if reserved_tbs_bytes > 0 else 0.0
 
 
@@ -100,12 +112,12 @@ class EpisodeMetricsTracker:
 
     slot_duration_ms: float = 0.5       # Default 30 kHz SCS -> 0.5 ms per slot
 
-    total_slots: int = 0
+    total_slots: int = 0                   # Slots seen so far
     ue_slots: int = 0                   # Sum over slots of the number of UEs tracked
-    cell_tx_active_slots: int = 0
-    cell_rx_active_slots: int = 0
-    totals: Dict[str, float] = field(default_factory=dict)
-    packet_delays_ms: List[float] = field(default_factory=list)
+    cell_tx_active_slots: int = 0          # Slots with the gNB transmitter awake
+    cell_rx_active_slots: int = 0          # Slots with the gNB receiver awake
+    totals: Dict[str, float] = field(default_factory=dict)  # Sum of every counter in _SUM_KEYS
+    packet_delays_ms: List[float] = field(default_factory=list)  # Delay of every delivered packet
 
     def __post_init__(self) -> None:
         """Start all counters at zero unless totals were passed in."""
@@ -122,7 +134,12 @@ class EpisodeMetricsTracker:
         self.packet_delays_ms = []
 
     def update(self, slot_stats: Dict[str, Any]) -> None:
-        """Ingest one slot dictionary (cell-level or per-UE) from NRMacScheduler.step_slot()."""
+        """
+        Ingest one slot dictionary (cell-level or per-UE) from NRMacScheduler.step_slot().
+
+        Args:
+            slot_stats: statistics of one slot
+        """
         self.total_slots += 1
         # Per-UE statistics have no cell entries: count one UE and an active cell.
         self.ue_slots += int(slot_stats.get("num_ues", 1))

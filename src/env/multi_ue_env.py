@@ -27,24 +27,38 @@ from src.env.phy_channel import MAX_MCS_INDEX, ChannelConfig, PowerModelConfig, 
 
 # Sizes of the two observation blocks; the class docstring lists every feature.
 PER_UE_OBS_DIM = 14
+# Features that describe the whole cell
 CELL_OBS_DIM = 7
 # Smaller steps than the single-UE codebook, because six UEs share the carrier.
 MULTI_UE_CG_PRB_CHOICES = (0, 4, 8, 16, 24, 36, 48)
+# Adds 10 slots (5 ms), the cycle of the IIoT traffic, to the single-UE periods.
+MULTI_UE_CG_PERIOD_CHOICES = (0, 2, 4, 8, 10, 16, 32)
+
+# Moving a running CG costs a DCI, so the average wait must shrink by at least this much.
+CG_REALIGN_MIN_GAIN_SLOTS = 1.5
 
 
 def default_multi_ue_scheduler() -> SchedulerConfig:
-    """Scheduler codebooks for the multi-UE action space (PRB index 0 allocates nothing)."""
-    return SchedulerConfig(cg_prb_choices=MULTI_UE_CG_PRB_CHOICES)
+    """Codebooks (PRB index 0 allocates nothing) and procedures of the multi-UE cell."""
+    return SchedulerConfig(
+        cg_period_choices=MULTI_UE_CG_PERIOD_CHOICES,
+        cg_prb_choices=MULTI_UE_CG_PRB_CHOICES,
+        cg_retx_by_dg=True,
+        cg_sr_delay_slots=4,
+        cg_align_to_arrivals=True,
+        cell_dtx_backlog_hold=True,
+    )
 
 
 @dataclass
 class UEProfileConfig:
     """Traffic, QoS priority and channel quality of one UE."""
 
-    ue_id: int = 0
+    ue_id: int = 0                         # Index of the UE, used as a label
     traffic_type: str = "xr"               # "xr", "iiot" or "mmpp"
-    priority_weight: float = 1.0
-    mean_sinr_db: float = 14.0
+    priority_weight: float = 1.0           # Weight in the reward and in scheduling
+    mean_sinr_db: float = 14.0             # Average link quality
+    # Changes to the defaults of the traffic model
     traffic_params: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -69,43 +83,45 @@ def default_ue_fleet() -> List[UEProfileConfig]:
 class MultiUERewardWeights:
     """Cell-level multi-objective reward weights."""
 
-    w_throughput: float = 1.0
-    w_delay: float = 0.8
-    w_violation: float = 3.0
-    w_ue_energy: float = 0.35
-    w_gnb_energy: float = 0.25
+    w_throughput: float = 1.0              # Benefit: delivered bytes
+    w_delay: float = 0.8                   # Packet delay relative to the delay budget
+    w_violation: float = 3.0               # Share of late or dropped packets
+    w_ue_energy: float = 0.35              # Energy of the UEs
+    w_gnb_energy: float = 0.25             # Energy of the gNB
     # CG waste is charged mainly per PRB: a high cost per idle occasion makes PPO give up
     # CG before it finds good settings, a low cost per PRB leads to oversized grants.
-    w_cg_idle: float = 0.3
-    w_prb_waste: float = 1.5
-    w_prb_collision: float = 1.5
-    w_signaling: float = 0.1
+    w_cg_idle: float = 0.3                 # Empty CG occasions
+    w_prb_waste: float = 1.5               # Reserved CG PRBs without payload
+    w_prb_collision: float = 1.5           # CG PRBs that did not fit on the carrier
+    w_signaling: float = 0.1               # DCIs on the PDCCH
 
 
 @dataclass
 class MultiUEEnvConfig:
     """Configuration of the shared-carrier multi-UE environment."""
 
-    episode_slots: int = 2000
-    decision_interval_slots: int = 20
-    total_carrier_prbs: int = 106
+    episode_slots: int = 2000              # 1 s at 0.5 ms per slot
+    decision_interval_slots: int = 20      # One decision every 10 ms
+    total_carrier_prbs: int = 106          # 40 MHz carrier
     # Cell sleep patterns in slots: period 0 = always on, otherwise awake for on_ratio of it.
     cell_dtx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
-    cell_dtx_on_ratio: float = 0.25
-    cell_drx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)
-    cell_drx_on_ratio: float = 0.25
-    ue_profiles: List[UEProfileConfig] = field(default_factory=default_ue_fleet)
+    cell_dtx_on_ratio: float = 0.25        # Active share of the Cell DTX cycle
+    cell_drx_period_choices: Tuple[int, ...] = (0, 8, 16, 32)  # Same for the gNB receiver
+    cell_drx_on_ratio: float = 0.25        # Active share of the Cell DRX cycle
+    ue_profiles: List[UEProfileConfig] = field(default_factory=default_ue_fleet)  # One entry per UE
+    # Codebooks, timers and procedures
     scheduler: SchedulerConfig = field(default_factory=default_multi_ue_scheduler)
-    power: PowerModelConfig = field(default_factory=PowerModelConfig)
+    power: PowerModelConfig = field(default_factory=PowerModelConfig)  # Power model of UE and gNB
+    # Objective of the agent
     reward_weights: MultiUERewardWeights = field(default_factory=MultiUERewardWeights)
     channel: ChannelConfig = field(default_factory=ChannelConfig)  # mean SINR set per UE
-    seed: Optional[int] = None
+    seed: Optional[int] = None             # Seed of the first episode; None = random
 
     # Scales that map raw byte counts to about [0, 1] in observations and rewards.
     buffer_norm_bytes: float = 16000.0
-    arrival_window_slots: int = 100
-    throughput_norm_bytes: float = 4000.0
-    forecast_bytes_norm: float = 8000.0
+    arrival_window_slots: int = 100        # Arrival history: 50 ms
+    throughput_norm_bytes: float = 4000.0  # Bytes per window mapped to 1.0
+    forecast_bytes_norm: float = 8000.0    # Forecast bytes mapped to 1.0
 
 
 class MultiUENRPuschEnv(gym.Env):
@@ -134,7 +150,12 @@ class MultiUENRPuschEnv(gym.Env):
     metadata = {"render_modes": []}
 
     def __init__(self, config: Optional[MultiUEEnvConfig] = None) -> None:
-        """Build the cell simulator, one traffic source and channel per UE, and the spaces."""
+        """
+        Build the cell simulator, one traffic source and channel per UE, and the spaces.
+
+        Args:
+            config: environment settings; None = the defaults
+        """
         super().__init__()
         self.cfg = config or MultiUEEnvConfig()
         if not self.cfg.ue_profiles:
@@ -199,7 +220,13 @@ class MultiUENRPuschEnv(gym.Env):
         seed: Optional[int] = None,
         options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """Start a new episode; the configured seed applies to the first reset only."""
+        """
+        Start a new episode; the configured seed applies to the first reset only.
+
+        Args:
+            seed: random seed; None = not reproducible
+            options: unused; part of the Gymnasium interface
+        """
         # Use the configured seed once. Later resets continue the random stream, so training
         # episodes differ from each other.
         if seed is None and self._initial_seed is not None:
@@ -239,7 +266,15 @@ class MultiUENRPuschEnv(gym.Env):
         }
 
     def _link_adapted_mcs(self, ue_id: int, num_prbs: int, repetitions: int, offset: int) -> int:
-        """MCS for the average SINR at this allocation width, shifted by the chosen offset."""
+        """
+        MCS for the average SINR at this allocation width, shifted by the chosen offset.
+
+        Args:
+            ue_id: index of the UE
+            num_prbs: number of allocated PRBs
+            repetitions: PUSCH repetitions per occasion
+            offset: MCS steps added to the link-adapted value
+        """
         channel_cfg = self.sim.channels[ue_id].cfg
         sinr = self.sim.telemetry[ue_id].sinr_avg_db
         # A wide allocation spreads the limited UE power over more PRBs, lowering the SINR.
@@ -248,8 +283,35 @@ class MultiUENRPuschEnv(gym.Env):
         mcs = select_mcs(sinr, self.sched.dg_target_bler, repetitions) + offset
         return int(np.clip(mcs, 0, MAX_MCS_INDEX))
 
+    def _aligned_offset(self, ue_id: int, period: int) -> Optional[int]:
+        """
+        CG offset with the shortest average wait for the recent arrivals of a UE.
+
+        Returns None if the current offset is good enough or too little is known.
+
+        Args:
+            ue_id: index of the UE
+            period: CG period in slots
+        """
+        arrivals = self.sim.telemetry[ue_id].arrival_slots(self.sim.slot)
+        if len(arrivals) < 2:
+            return None
+        # waits[o]: mean number of slots from an arrival to the next occasion at offset o
+        waits = ((np.arange(period)[:, None] - arrivals[None, :]) % period).mean(axis=1)
+        best = int(np.argmin(waits))
+        cg = self.mac.ues[ue_id].cg
+        running = cg.active and cg.periodicity_slots == period
+        if running and waits[cg.slot_offset] - waits[best] < CG_REALIGN_MIN_GAIN_SLOTS:
+            return None
+        return best
+
     def _apply_action(self, action: np.ndarray) -> None:
-        """Configure CG and C-DRX of every UE and the Cell DTX and Cell DRX patterns."""
+        """
+        Configure CG and C-DRX of every UE and the Cell DTX and Cell DRX patterns.
+
+        Args:
+            action: one index per action dimension
+        """
         params = self.decode_action(action)
         for k, ue_params in enumerate(params["per_ue"]):
             # CG needs both a period and PRBs; index 0 of either codebook switches it off.
@@ -263,6 +325,10 @@ class MultiUENRPuschEnv(gym.Env):
                         k, ue_params["cg_prbs"], ue_params["cg_repetitions"], ue_params["mcs_offset"]
                     ),
                 }
+                if self.sched.cg_align_to_arrivals:
+                    offset = self._aligned_offset(k, ue_params["cg_period_slots"])
+                    if offset is not None:
+                        mac_action["slot_offset"] = offset
             else:
                 mac_action = {"cg_active": False}
             # DRX is configured with or without CG; a cycle of 0 keeps the UE awake.
@@ -322,6 +388,9 @@ class MultiUENRPuschEnv(gym.Env):
 
         The shares add up to the reward of the cell. QoS terms are weighted by UE
         priority; energy, waste and signaling count for the UE that caused them.
+
+        Args:
+            window: aggregated results of the simulated decision window
         """
         cfg = self.cfg
         w = cfg.reward_weights

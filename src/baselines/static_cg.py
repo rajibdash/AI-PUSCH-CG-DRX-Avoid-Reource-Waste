@@ -22,6 +22,9 @@ def make_static_aggressive_cg(
 
     Minimizes latency at the cost of the worst CG waste and energy. A robust
     MCS is used because the wide allocation is power limited.
+
+    Args:
+        scheduler: codebooks used to encode the actions; None = the defaults
     """
     policy = StaticCGWithDRXPolicy(
         # 2 slots = 1 ms; the widest PRB choice
@@ -48,6 +51,9 @@ def make_static_conservative_cg(
 
     Saves energy and spectrum but violates latency under jitter and bursts.
     The README's 10 ms period maps to the nearest codebook entry (16 slots).
+
+    Args:
+        scheduler: codebooks used to encode the actions; None = the defaults
     """
     policy = StaticCGWithDRXPolicy(
         # 20 slots = 10 ms; PRBs for the average rather than the peak load

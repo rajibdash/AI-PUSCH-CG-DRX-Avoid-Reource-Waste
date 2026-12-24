@@ -25,7 +25,12 @@ __all__ = [
 
 
 def get_readme_baselines(scheduler: Optional[SchedulerConfig] = None) -> List[BaseSchedulerPolicy]:
-    """The four standard baselines of README section 6.2."""
+    """
+    The four standard baselines of README section 6.2.
+
+    Args:
+        scheduler: codebooks used to encode the actions; None = the defaults
+    """
     # Same order as in README section 6.2
     return [
         make_dg_only_baseline(scheduler),
@@ -38,5 +43,10 @@ def get_readme_baselines(scheduler: Optional[SchedulerConfig] = None) -> List[Ba
 def get_benchmark_baselines(
     scheduler: Optional[SchedulerConfig] = None,
 ) -> List[BaseSchedulerPolicy]:
-    """README baselines plus the reference policies of `src.baselines.policies`."""
+    """
+    README baselines plus the reference policies of `src.baselines.policies`.
+
+    Args:
+        scheduler: codebooks used to encode the actions; None = the defaults
+    """
     return get_readme_baselines(scheduler) + get_all_baselines(scheduler)

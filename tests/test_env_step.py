@@ -22,10 +22,12 @@ from src.env.traffic_models import build_traffic_generator, generate_arrival_tra
 from src.utils.config import build_env_config, build_multi_ue_config, load_config
 from src.utils.evaluation import evaluate_policy
 
+# All traffic models; most tests run once for each
 PROFILES = ("xr", "iiot", "mmpp")
 
 
 def _make_env(kind: str, slots: int = 200):
+    """Create a short single-UE or multi-UE environment."""
     # Short episodes of 200 slots (10 decisions) keep the tests fast.
     if kind == "multi":
         return MultiUENRPuschEnv(MultiUEEnvConfig(episode_slots=slots))
@@ -33,6 +35,7 @@ def _make_env(kind: str, slots: int = 200):
 
 
 def _rollout(env, seed: int):
+    """Play one episode with random actions."""
     # Seed the random actions too; otherwise two rollouts could never match.
     env.action_space.seed(seed)
     obs, _ = env.reset(seed=seed)
@@ -50,11 +53,15 @@ def _rollout(env, seed: int):
 
 @pytest.mark.parametrize("kind", [*PROFILES, "multi"])
 class TestEnvironments:
+    """Checks that apply to every environment and traffic model."""
+
     def test_gymnasium_api(self, kind: str) -> None:
+        """The environment passes the official Gymnasium checker."""
         # Official Gymnasium checker: spaces, return types, seeding
         check_env(_make_env(kind), skip_render_check=True)
 
     def test_same_seed_reproduces_episode(self, kind: str) -> None:
+        """Equal seeds give equal episodes, other seeds do not."""
         # Two runs with the same seed and one with a different seed
         obs_a, rew_a, _ = _rollout(_make_env(kind), seed=7)
         obs_b, rew_b, _ = _rollout(_make_env(kind), seed=7)
@@ -64,6 +71,7 @@ class TestEnvironments:
         assert not np.array_equal(obs_a, obs_c)
 
     def test_episode_length_and_kpi_bounds(self, kind: str) -> None:
+        """Episodes have the right length and all ratios are valid."""
         _, rewards, summary = _rollout(_make_env(kind), seed=3)
         assert len(rewards) == 10  # 200 slots / 20-slot decision window
         # Ratios outside [0, 1] would reveal an accounting error.
@@ -81,6 +89,7 @@ class TestEnvironments:
 
 @pytest.mark.parametrize("profile", PROFILES)
 def test_traffic_generators_emit_valid_packets(profile: str) -> None:
+    """Every packet has a size, a delay budget and the right slot."""
     # 200 ms are long enough for every profile to produce packets.
     generator = build_traffic_generator(profile, seed=123)
     packets = [(slot, pkt) for slot in range(400) for pkt in generator.step(slot)]
@@ -90,6 +99,7 @@ def test_traffic_generators_emit_valid_packets(profile: str) -> None:
 
 
 def test_xr_frame_rate_matches_configuration() -> None:
+    """The XR model produces the configured frame rate."""
     # 60 fps for 10 s = 600 frames; jitter may move a few across the borders.
     trace = generate_arrival_trace(build_traffic_generator("xr", seed=1), 20_000)  # 10 s
     assert np.count_nonzero(trace) == pytest.approx(600, abs=3)
@@ -97,6 +107,7 @@ def test_xr_frame_rate_matches_configuration() -> None:
 
 @pytest.mark.parametrize("profile", PROFILES)
 def test_baselines_run_cleanly(profile: str) -> None:
+    """All single-UE baselines complete and report consistent KPIs."""
     # Eight policies with unique names, because the names are the result keys.
     baselines = get_benchmark_baselines()
     assert len({p.name for p in baselines}) == 8
@@ -109,6 +120,7 @@ def test_baselines_run_cleanly(profile: str) -> None:
 
 
 def test_multi_ue_baselines_run_cleanly() -> None:
+    """All multi-UE baselines complete with a per-UE breakdown."""
     for policy in get_multi_ue_baselines(_make_env("multi")):
         kpis = evaluate_policy(policy, lambda: _make_env("multi"), n_episodes=1)
         # The per-UE breakdown must keep the order and labels of the fleet.
@@ -116,7 +128,22 @@ def test_multi_ue_baselines_run_cleanly() -> None:
         assert kpis["per_ue"][2]["traffic_type"] == "iiot"
 
 
+def test_cg_is_aligned_to_periodic_traffic() -> None:
+    """CG occasions move to the slots in which the IIoT packets arrive."""
+    env = MultiUENRPuschEnv(MultiUEEnvConfig(episode_slots=200))
+    env.reset(seed=0)
+    action = np.zeros(env.action_space.shape, dtype=np.int64)
+    # UE 2 is an IIoT UE: give it an 8-PRB grant with a period of 10 slots, its traffic cycle.
+    action[10:15] = [env.sched.cg_period_choices.index(10), env.sched.cg_prb_choices.index(8), 0, 2, 0]
+    # The first window shows the arrivals, the second decision uses them.
+    env.step(action)
+    env.step(action)
+    assert env.mac.ues[2].cg.slot_offset == env.sim.traffic[2]._offset_slot % 10
+
+
 class TestConfig:
+    """Loading, merging and validating the YAML files."""
+
     def test_yaml_defaults_match_code_defaults(self) -> None:
         """The YAML files document the dataclass defaults, so the two must not drift."""
         cfg = load_config()
@@ -133,6 +160,7 @@ class TestConfig:
         assert replace(multi, ue_profiles=profiles) == MultiUEEnvConfig()
 
     def test_extra_file_overrides_defaults(self, tmp_path) -> None:
+        """A user file replaces only the values it contains."""
         # "1e1" checks that numbers PyYAML reads as strings are converted.
         extra = tmp_path / "extra.yaml"
         extra.write_text(
@@ -146,6 +174,7 @@ class TestConfig:
 
     @pytest.mark.parametrize("text", ["scheduler: {cg_periodicities: [1]}", "phy: {total_prbs: 1}"])
     def test_unknown_keys_are_rejected(self, tmp_path, text: str) -> None:
+        """Misspelled keys raise an error."""
         # A misspelled key and a misspelled section must both raise an error.
         extra = tmp_path / "extra.yaml"
         extra.write_text(text)

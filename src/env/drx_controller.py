@@ -18,7 +18,9 @@ from dataclasses import dataclass, replace
 
 # UE power states without transmission; the scheduler adds "TX" for PUSCH slots.
 ACTIVE = "ACTIVE"
+# Shallow sleep with a fast wake-up
 LIGHT_SLEEP = "LIGHT_SLEEP"
+# Lowest power, but waking up costs extra energy
 DEEP_SLEEP = "DEEP_SLEEP"
 
 
@@ -44,10 +46,10 @@ class DRXConfig:
 class CellPatternConfig:
     """One Rel-18 Cell DTX or Cell DRX periodic active pattern at the gNB."""
 
-    enabled: bool = False
-    cycle_slots: int = 40
-    offset_slots: int = 0
-    on_slots: int = 8
+    enabled: bool = False                  # False keeps the cell always on
+    cycle_slots: int = 40                  # Length of the pattern in slots
+    offset_slots: int = 0                  # Shift of the first active window in slots
+    on_slots: int = 8                      # Active slots at the start of each cycle
     # Cell DRX only: also receive CG occasions outside the periodic window.
     align_to_cg: bool = True
 
@@ -56,7 +58,12 @@ class UeDrxController:
     """Slot-level C-DRX state machine for a single UE."""
 
     def __init__(self, config: DRXConfig | None = None) -> None:
-        """Start awake with all timers stopped."""
+        """
+        Start awake with all timers stopped.
+
+        Args:
+            config: DRX parameters; None = the defaults
+        """
         self.config = config or DRXConfig()
         # Remaining slots of each timer; 0 means stopped.
         self.on_duration_timer = 0
@@ -87,6 +94,10 @@ class UeDrxController:
 
         The UE is in Active Time while the on-duration, inactivity or UL
         retransmission timer runs, or while a Scheduling Request is pending.
+
+        Args:
+            slot: slot index since the start of the episode
+            sr_pending: True while the UE waits for the answer to an SR
         """
         cfg = self.config
         # Without DRX the UE monitors PDCCH in every slot.
@@ -153,7 +164,12 @@ class CellPatternController:
     """Periodic active-window pattern of the gNB transmitter or receiver."""
 
     def __init__(self, config: CellPatternConfig | None = None) -> None:
-        """Default to a disabled pattern (cell always on)."""
+        """
+        Default to a disabled pattern (cell always on).
+
+        Args:
+            config: pattern; None = always on
+        """
         self.config = config or CellPatternConfig()
 
     def reconfigure(self, config: CellPatternConfig) -> None:
