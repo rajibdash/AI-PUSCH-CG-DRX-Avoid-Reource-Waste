@@ -128,17 +128,18 @@ def test_multi_ue_baselines_run_cleanly() -> None:
         assert kpis["per_ue"][2]["traffic_type"] == "iiot"
 
 
-def test_cg_is_aligned_to_periodic_traffic() -> None:
-    """CG occasions move to the slots in which the IIoT packets arrive."""
+def test_cg_is_aligned_only_with_assistance_information() -> None:
+    """The gNB knows the arrival times of periodic IIoT traffic, but not of XR or MMPP."""
     env = MultiUENRPuschEnv(MultiUEEnvConfig(episode_slots=200))
     env.reset(seed=0)
+    known = [source.assistance_info() is not None for source in env.sim.traffic]
+    assert known == [False, False, True, True, False, False]
+    assert env._aligned_offset(0, 10) is None
+    # Give UE 2 (IIoT) an 8-PRB grant with its traffic cycle of 10 slots.
     action = np.zeros(env.action_space.shape, dtype=np.int64)
-    # UE 2 is an IIoT UE: give it an 8-PRB grant with a period of 10 slots, its traffic cycle.
-    action[10:15] = [env.sched.cg_period_choices.index(10), env.sched.cg_prb_choices.index(8), 0, 2, 0]
-    # The first window shows the arrivals, the second decision uses them.
+    action[10:15] = [env.sched.cg_period_choices.index(10), 2, 0, 2, 0]
     env.step(action)
-    env.step(action)
-    assert env.mac.ues[2].cg.slot_offset == env.sim.traffic[2]._offset_slot % 10
+    assert env.mac.ues[2].cg.slot_offset == env.sim.traffic[2]._offset_slot
 
 
 class TestConfig:

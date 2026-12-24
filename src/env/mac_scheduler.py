@@ -100,7 +100,7 @@ class SchedulerConfig:
     # Optional procedures, off by default and enabled for the multi-UE cell
     cg_retx_by_dg: bool = False            # Resend a failed CG block with a Dynamic Grant
     cg_sr_delay_slots: int = 0             # Longest wait for CG before an SR; 0 = one period
-    cg_align_to_arrivals: bool = False     # Start CG occasions when packets usually arrive
+    cg_align_to_arrivals: bool = False     # Start CG when announced packets arrive (TSC info)
     cell_dtx_backlog_hold: bool = False    # Keep serving a UE outside Cell DTX until it is empty
 
     @property

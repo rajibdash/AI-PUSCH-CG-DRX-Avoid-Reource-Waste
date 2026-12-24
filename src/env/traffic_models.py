@@ -13,7 +13,7 @@ Author: Rajib Dash
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -106,6 +106,14 @@ class BaseTrafficGenerator:
         )
         self._next_packet_id += 1
         return pkt
+
+    def assistance_info(self) -> Optional[Tuple[int, int]]:
+        """
+        TSC assistance information (TS 23.501) that the core network gives to the gNB.
+
+        Returns (period, first arrival) in slots, or None if the traffic is not periodic.
+        """
+        return None
 
     def step(self, slot: int) -> List[Packet]:
         """Generate packets arriving during the given slot."""
@@ -283,6 +291,10 @@ class IIoTTrafficGenerator(BaseTrafficGenerator):
         """
         super().reset(seed)
         self._offset_slot = int(self.rng.integers(0, self.period_slots))
+
+    def assistance_info(self) -> Optional[Tuple[int, int]]:
+        """Return the cycle and the first arrival; random alarms are not announced."""
+        return self.period_slots, self._offset_slot
 
     def step(self, slot: int) -> List[Packet]:
         """

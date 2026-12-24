@@ -34,9 +34,6 @@ MULTI_UE_CG_PRB_CHOICES = (0, 4, 8, 16, 24, 36, 48)
 # Adds 10 slots (5 ms), the cycle of the IIoT traffic, to the single-UE periods.
 MULTI_UE_CG_PERIOD_CHOICES = (0, 2, 4, 8, 10, 16, 32)
 
-# Moving a running CG costs a DCI, so the average wait must shrink by at least this much.
-CG_REALIGN_MIN_GAIN_SLOTS = 1.5
-
 
 def default_multi_ue_scheduler() -> SchedulerConfig:
     """Codebooks (PRB index 0 allocates nothing) and procedures of the multi-UE cell."""
@@ -285,25 +282,24 @@ class MultiUENRPuschEnv(gym.Env):
 
     def _aligned_offset(self, ue_id: int, period: int) -> Optional[int]:
         """
-        CG offset with the shortest average wait for the recent arrivals of a UE.
+        CG offset with the shortest average wait for the periodic traffic of a UE.
 
-        Returns None if the current offset is good enough or too little is known.
+        The gNB knows the arrival times only from TSC assistance information. Without it
+        (XR, bursty traffic) the result is None and the CG starts in the next slot.
 
         Args:
             ue_id: index of the UE
             period: CG period in slots
         """
-        arrivals = self.sim.telemetry[ue_id].arrival_slots(self.sim.slot)
-        if len(arrivals) < 2:
+        info = self.sim.traffic[ue_id].assistance_info()
+        if info is None:
             return None
+        traffic_period, first = info
+        # The arrival phases within the CG period repeat after `period` packets.
+        arrivals = first + traffic_period * np.arange(period)
         # waits[o]: mean number of slots from an arrival to the next occasion at offset o
         waits = ((np.arange(period)[:, None] - arrivals[None, :]) % period).mean(axis=1)
-        best = int(np.argmin(waits))
-        cg = self.mac.ues[ue_id].cg
-        running = cg.active and cg.periodicity_slots == period
-        if running and waits[cg.slot_offset] - waits[best] < CG_REALIGN_MIN_GAIN_SLOTS:
-            return None
-        return best
+        return int(np.argmin(waits))
 
     def _apply_action(self, action: np.ndarray) -> None:
         """

@@ -157,11 +157,6 @@ class UeTelemetry:
             return 0.0
         return float(sum(1 for b in self._bytes if b > 0) / len(self._bytes))
 
-    def arrival_slots(self, next_slot: int) -> np.ndarray:
-        """Slots of the recent arrivals; `next_slot` is the slot after the last record."""
-        first = next_slot - len(self._bytes)
-        return np.array([first + i for i, b in enumerate(self._bytes) if b > 0], dtype=np.int64)
-
     @property
     def burstiness(self) -> float:
         """Squared coefficient of variation of inter-arrival times, mapped to [0, 1)."""

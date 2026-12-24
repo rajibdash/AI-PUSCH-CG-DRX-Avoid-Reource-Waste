@@ -531,14 +531,14 @@ The default fleet has six UEs on a 106-PRB carrier: two XR, two IIoT and two MMP
 
   | Option | Effect |
   | :--- | :--- |
-  | `cg_align_to_arrivals` | Starts CG occasions in the slots in which packets of the UE usually arrive, estimated from the last 50 ms |
+  | `cg_align_to_arrivals` | Starts CG occasions in the slots in which packets of the UE arrive. The gNB knows them only for periodic IIoT traffic, from TSC assistance information (TS 23.501) |
   | `cg_retx_by_dg` | Resends a failed CG block with a Dynamic Grant after one HARQ round trip instead of waiting for the next occasion |
   | `cg_sr_delay_slots` | Lets a UE with CG send an SR after 4 slots at the latest, so alarms do not wait for a long CG period |
   | `cell_dtx_backlog_hold` | Suspends Cell DTX for a UE until its queue is empty; costs one DCI |
 
 * **Baselines (`src/baselines/multi_ue.py`):** priority-based DG only, static CG, static CG + DRX, and a traffic-aware heuristic.
 * **PPO agent (`src/models/per_ue_ppo.py`):** every UE is an agent that receives its own share of the reward (`info["ue_rewards"]`; the shares add up to the cell reward), and one more agent selects the Cell DTX and Cell DRX periods. All agents share one network. With a single reward for the whole cell, PPO switched CG on or off for all UEs alike, whatever the reward weights.
-* **Reward weights:** set in `multi_ue.reward_weights` (`configs/env_default.yaml`). `w_prb_waste` steers the grant size and `w_cg_idle` the willingness to use CG: in tests with higher waste costs PPO mostly gave up CG, and with lower ones it chose oversized grants.
+* **Reward weights:** set in `multi_ue.reward_weights` (`configs/env_default.yaml`). `w_prb_waste` steers the grant size and `w_cg_idle` the willingness to use CG: with `w_prb_waste` at 3 or 5 instead of 1.5, three of four training runs gave up CG. **Open limit:** the grant size differs between training seeds (PRB utilization 25% and 39% in one test). Raising the waste costs gradually during training made it consistent (45–48%), but smaller grants missed more deadlines (1.3% instead of 0.9%) and lowered the reward, so this is not used.
 
 ### 13.3 Cell DTX and Cell DRX
 
@@ -605,7 +605,7 @@ Sections 1–7 describe the target design. The code currently differs in these p
 * The gNB always recognizes a skipped CG occasion. PUSCH DTX detection errors (missed detection, false alarm) and missed DCIs are not modeled.
 * Each UE has one HARQ process, and a CG transport block is built from the queue at the start of its occasion.
 * `power.gnb_tx_power_share` (0.8) splits the 135 W between the active and micro-sleep states into 108 W for the transmitter and 27 W for the receiver. This split is an assumption, not a 3GPP value.
-* `cg_align_to_arrivals` uses the true arrival slots. A real gNB would estimate them from received data or get them from the core network (TSC assistance information).
+* `cg_align_to_arrivals` assumes exact TSC assistance information: no clock drift between the application and the gNB. The observation of the agent is still idealized: it contains the true queue size, delay and arrival history of every UE.
 * `cell_dtx_backlog_hold` simplifies the Rel-18 deactivation of Cell DTX by DCI: it applies to one UE instead of the whole cell.
 * The UE monitors PDCCH according to its own C-DRX cycle; it saves no extra power while Cell DTX is non-active.
 * The gNB draws 180 W while active, whatever the load. With a single low-rate UE, gNB energy per MB is therefore very high and dominates total energy.
