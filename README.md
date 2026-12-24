@@ -4,7 +4,7 @@
 
 Reducing Configured Grant resource waste, latency and energy use with reinforcement learning.
 
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/) [![Gymnasium](https://img.shields.io/badge/Gymnasium-0.29%2B-0081A5)](https://gymnasium.farama.org/) [![Stable-Baselines3](https://img.shields.io/badge/Stable--Baselines3-PPO-4B8BBE)](https://stable-baselines3.readthedocs.io/) [![3GPP Rel-18](https://img.shields.io/badge/3GPP-Rel--18-005EB8)](#18-references) [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+[![CI](https://github.com/rajibdash/AI-PUSCH-CG-DRX-Avoid-Reource-Waste/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rajibdash/AI-PUSCH-CG-DRX-Avoid-Reource-Waste/actions/workflows/ci.yml) [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/) [![Gymnasium](https://img.shields.io/badge/Gymnasium-0.29%2B-0081A5)](https://gymnasium.farama.org/) [![Stable-Baselines3](https://img.shields.io/badge/Stable--Baselines3-PPO-4B8BBE)](https://stable-baselines3.readthedocs.io/) [![3GPP Rel-18](https://img.shields.io/badge/3GPP-Rel--18-005EB8)](#18-references) [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
 </div>
 
@@ -318,6 +318,7 @@ Your GitHub simulation repository should automatically generate the following ev
 ```text
 AI-PUSCH-CG-DRX-Avoid-Reource-Waste/
 ├── README.md                     # Project overview, installation, quickstart & results
+├── .github/workflows/ci.yml      # CI: compile, lint and test every push to main
 ├── LICENSE                       # MIT License
 ├── requirements.txt              # torch, gymnasium, stable-baselines3, numpy, scipy, matplotlib, pyyaml, tensorboard, pytest
 ├── configs/
@@ -702,6 +703,8 @@ python -m pytest
 | `test_cg_waste.py` | TBS, idle/padding/repetition waste, collisions, DG fallback, Cell DTX and Cell DRX |
 | `test_env_step.py` | Gymnasium API, seeding, traffic models, baselines, configuration |
 | `test_pipeline.py` | Predictor, PPO training, command-line scripts, figures |
+
+`.github/workflows/ci.yml` compiles, lints and tests every push and pull request to `main` on Python 3.10 and 3.12. Full training and the benchmarks are not part of it.
 
 ---
 

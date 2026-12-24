@@ -1,0 +1,51 @@
+# Checks every push and pull request to main: compile, lint and all tests.
+# Full PPO training and the benchmarks take too long for CI and are run by hand.
+#
+# Author: Rajib Dash
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# The job only needs to read the code.
+permissions:
+  contents: read
+
+# A newer push cancels the outdated run of the same branch.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false           # Show the result of every Python version
+      matrix:
+        python-version: ["3.10", "3.12"]
+    env:
+      OMP_NUM_THREADS: 1         # Small networks run faster on a single thread
+      MPLBACKEND: Agg            # Draw figures without a display
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: |
+          # The CPU build of PyTorch is much smaller than the default CUDA build.
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt pyflakes
+      - name: Compile all sources
+        run: python -m compileall -q src scripts tests
+      - name: Lint
+        run: python -m pyflakes src scripts tests
+      - name: Run the tests
+        run: python -m pytest -q
